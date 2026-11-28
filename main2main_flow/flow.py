@@ -1057,16 +1057,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # provider block extends opencode's model catalog with
             # deepseek-flash — models.dev does not list it yet, so without
             # this entry `--model deepseek/deepseek-flash` fails to resolve.
-            # The credential is scoped to the AI_REVIEW_API gateway.  This
-            # repo-local config wins over the global one (OPENCODE_CONFIG is
-            # set below), so the gateway baseURL has to be repeated here;
-            # without it opencode falls back to https://api.deepseek.com and
-            # rejects the gateway key with 401.
+            # OPENCODE_CONFIG points at this file, so it takes precedence
+            # over the global opencode config; the provider baseURL belongs
+            # here too when AI_REVIEW_API names a gateway.
             deepseek_provider: dict = {
                 "models": {
-                    # Both names must resolve here: the flow default
-                    # (deepseek-flash) and the workflow's MAIN2MAIN_MODEL
-                    # default (deepseek/deepseek-v4.1-flash).
+                    # The flow default and the workflow's MAIN2MAIN_MODEL
+                    # default both need a catalog entry.
                     "deepseek-flash": {},
                     "deepseek-v4.1-flash": {},
                 }
