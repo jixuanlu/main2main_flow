@@ -1057,14 +1057,24 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # provider block extends opencode's model catalog with
             # deepseek-flash — models.dev does not list it yet, so without
             # this entry `--model deepseek/deepseek-flash` fails to resolve.
+            # OPENCODE_CONFIG points at this file, so it takes precedence
+            # over the global opencode config; the provider baseURL belongs
+            # here too when AI_REVIEW_API names a gateway.
+            deepseek_provider: dict = {
+                "models": {
+                    # The flow default and the workflow's MAIN2MAIN_MODEL
+                    # default both need a catalog entry.
+                    "deepseek-flash": {},
+                    "deepseek-v4.1-flash": {},
+                }
+            }
+            api_base = os.getenv("AI_REVIEW_API", "").strip()
+            if api_base:
+                deepseek_provider["options"] = {"baseURL": api_base}
             opencode_config = {
                 "$schema": "https://opencode.ai/config.json",
                 "provider": {
-                    "deepseek": {
-                        "models": {
-                            "deepseek-flash": {}
-                        }
-                    }
+                    "deepseek": deepseek_provider
                 },
                 "mcp": {
                     "vllm-report": {
