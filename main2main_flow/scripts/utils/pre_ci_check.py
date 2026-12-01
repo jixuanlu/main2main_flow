@@ -453,12 +453,53 @@ def _missing_mypy_paths(output: str) -> list[str]:
     return found
 
 
+_BASE_MYPY_ISSUES_FILE = WORKSPACE_DIR / "base_mypy_issues.json"
+_MYPY_ISSUE_RE = re.compile(r"^(.+\.py):(\d+):(?:\d+:)?\s*error:\s*(.*)$")
+
+
+def _base_mypy_baseline_enabled() -> bool:
+    """MAIN2MAIN_BASE_MYPY_BASELINE=0 restores the strict (no-ratchet) gate."""
+    return os.environ.get(
+        "MAIN2MAIN_BASE_MYPY_BASELINE", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _mypy_issue_key(line: str) -> str:
+    """Normalize one mypy error line to a line-number-free key.
+
+    ``path|code|message`` (no line, no column): the adaptation shifts lines
+    when it inserts code above an error, and a line-based key would silently
+    un-exempt every pre-existing issue after the first edit.
+    """
+    m = _MYPY_ISSUE_RE.match(line.strip())
+    if not m:
+        return ""
+    path, _line, msg = m.groups()
+    code = ""
+    cm = re.search(r"\[([a-z0-9-]+)\]\s*$", msg)
+    if cm:
+        code = cm.group(1)
+        msg = msg[:cm.start()].rstrip()
+    return f"{path}|{code}|{msg}"
+
+
+def _load_base_mypy_issues() -> set[str]:
+    if not _base_mypy_baseline_enabled():
+        return set()
+    try:
+        record = json.loads(_BASE_MYPY_ISSUES_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return set(record.get("excluded", []))
+
+
 def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 vllm_release_path: str | Path | None = None, *,
                 fresh_cache: bool = False,
                 targets: tuple[str, ...] | None = None,
                 filter_sigs: tuple[str, ...] | None = None,
-                python_versions: tuple[str, ...] | None = None) -> dict:
+                python_versions: tuple[str, ...] | None = None,
+                apply_baseline: bool = True) -> dict:
     """Run mypy with the same core command and environment as vllm-ascend's CI.
 
     Mirrors the CI pre-commit job's "Run mypy" step: for each python version
@@ -795,12 +836,25 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 "harness_error": harness_error}
 
     _MYPY_ERR_RE = re.compile(r"^(.+\.py):(\d+):(?:\d+:)?\s*error:")
+    # Exempt issues already present on the pristine base tree (recorded at
+    # kickoff by compute_base_mypy_issues).  A baseline that is not
+    # upstream/main (experiment trees, accumulated sync commits) is checked
+    # by _changed_test_py_files, so its inherited type errors would
+    # otherwise fail every adaptation forever.
+    baseline = _load_base_mypy_issues() if apply_baseline else set()
     seen: set[str] = set()
+    ignored_keys: set[str] = set()
     for line in "\n".join(all_output).splitlines():
         stripped = line.strip()
-        if _MYPY_ERR_RE.search(stripped) and stripped not in seen:
-            seen.add(stripped)
-            all_violations.append(stripped)
+        if _MYPY_ERR_RE.search(stripped):
+            key = _mypy_issue_key(stripped)
+            if key and key in baseline:
+                ignored_keys.add(key)
+                continue
+            if stripped not in seen:
+                seen.add(stripped)
+                all_violations.append(stripped)
+    ignored = len(ignored_keys)
 
     if all_violations:
         ts_print(f"\n[pre_ci] mypy: {len(all_violations)} unique issue(s):")
@@ -810,6 +864,14 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"  ... and {len(all_violations) - 20} more (see pre_ci_check.json)")
         return {"violations": all_violations,
                 "detail": f"{len(all_violations)} mypy issue(s) "
+                          f"({', '.join(failed_units)})",
+                "harness_error": False}
+    if ignored:
+        ts_print(f"\n[pre_ci] mypy: ignoring {ignored} pre-existing "
+                 f"baseline issue(s)")
+        return {"violations": [],
+                "detail": f"mypy clean after ignoring {ignored} "
+                          f"pre-existing baseline issue(s) "
                           f"({', '.join(failed_units)})",
                 "harness_error": False}
     harness_error = (bool(failed_units)
@@ -824,6 +886,69 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                       f"({', '.join(failed_units)}){note}",
             "harness_error": harness_error}
 
+
+
+def compute_base_mypy_issues(
+        repo: Path, vllm_path: str | Path,
+        vllm_release_path: str | Path | None = None) -> dict | None:
+    """Snapshot the pristine base tree's mypy issue keys ONCE per run.
+
+    Called by the flow at kickoff, before the adapter touches anything.
+    ``_check_mypy`` type-checks every tests/examples file that
+    ``_changed_test_py_files`` reports, i.e. the whole gap between the
+    baseline tree and upstream/main — for a baseline that is not
+    upstream/main (experiment trees, accumulated sync commits) that gap is
+    hundreds of files carrying inherited errors the adaptation cannot own
+    (run 46684620942: 914 issues in 97 tests/ut/ files, 922 already present
+    on the first, unedited attempt).  mypy has no CI baseline exemption, so
+    without this ratchet the gate can never pass on such a tree.
+
+    Keys are ``path|code|message`` (no line numbers — the adaptation shifts
+    lines).  Detection only; ``MAIN2MAIN_BASE_MYPY_BASELINE=0`` disables
+    both recording and filtering.  Returns the written record, or None on
+    any failure — a failed snapshot simply means no exemption.
+    """
+    if not _base_mypy_baseline_enabled():
+        ts_print("[pre_ci] mypy: base-tree baseline disabled by env, skipping")
+        return None
+    vllm_path = Path(vllm_path)
+    if not (vllm_path / "vllm").exists():
+        ts_print(f"[pre_ci] mypy: no vllm source at {vllm_path}, "
+                 f"base-tree baseline skipped")
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "diff", "upstream/main", "--name-only", "--",
+             "tests/", "examples/"],
+            cwd=str(repo), capture_output=True, text=True)
+        if r.returncode == 0 and not r.stdout.strip():
+            ts_print("[pre_ci] mypy: base tree matches upstream/main on "
+                     "tests/examples — baseline snapshot unnecessary")
+            return None
+    except Exception:  # noqa: BLE001 — absence of the ref is not fatal
+        pass
+    ts_print("[pre_ci] mypy: snapshotting base-tree baseline ...")
+    try:
+        result = _check_mypy(repo, vllm_path, vllm_release_path,
+                             apply_baseline=False)
+    except Exception as exc:  # noqa: BLE001 — snapshot must never kill a run
+        ts_print(f"[pre_ci] mypy: base-tree baseline snapshot failed: {exc}")
+        return None
+    keys = sorted({k for k in (_mypy_issue_key(v)
+                               for v in result.get("violations", [])) if k})
+    record = {
+        "excluded": keys,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    try:
+        _BASE_MYPY_ISSUES_FILE.write_text(
+            json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        ts_print(f"[pre_ci] mypy: failed to write base-tree baseline: {exc}")
+        return None
+    ts_print(f"[pre_ci] mypy: base-tree baseline written "
+             f"({len(keys)} issue(s)) -> {_BASE_MYPY_ISSUES_FILE}")
+    return record
 
 
 def _module_binding_names(src_file: Path) -> set[str]:
