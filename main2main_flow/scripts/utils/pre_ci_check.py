@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -266,11 +267,22 @@ def _changed_test_py_files(repo: Path) -> list[str]:
         cwd=str(repo), capture_output=True, text=True)
     if r.returncode != 0:
         base = "HEAD"
+    # --diff-filter=d drops deletions (the baseline tree may not carry every
+    # file upstream/main has); the is_file() check drops paths that do not
+    # exist in THIS working tree, so mypy is never handed a missing target
+    # (it exits 2 "can't read file", which matches no error line).
     diff = subprocess.run(
-        ["git", "diff", base, "--name-only", "--", "tests/", "examples/"],
+        ["git", "diff", base, "--name-only", "--diff-filter=d", "--",
+         "tests/", "examples/"],
         cwd=str(repo), capture_output=True, text=True)
-    return [f for f in diff.stdout.splitlines()
-            if f.endswith(".py") and f.startswith(("tests/", "examples/"))]
+    candidates = [f for f in diff.stdout.splitlines()
+                  if f.endswith(".py") and f.startswith(("tests/", "examples/"))]
+    present = [f for f in candidates if (repo / f).is_file()]
+    dropped = len(candidates) - len(present)
+    if dropped:
+        ts_print(f"[pre_ci] mypy: ignoring {dropped} changed test file(s) "
+                 f"missing from the worktree")
+    return present
 
 
 _MYPY_VENV_ENV = "MAIN2MAIN_MYPY_VENV"
@@ -420,6 +432,25 @@ def _mypy_cache_key(repo: Path, vllm_root: str | Path | None,
     digest = hashlib.sha256(ini + b"\0" + head.encode() + b"\0"
                             + numpy_spec.encode())
     return digest.hexdigest()[:12]
+
+
+_MYPY_MISSING_FILE_RE = re.compile(r"can't read file '([^']+)'")
+
+
+def _missing_mypy_paths(output: str) -> list[str]:
+    """Paths mypy reported as unreadable from its fatal (exit 2) output.
+
+    A missing target aborts the whole run with ``can't read file '...'``
+    and no parseable error line, so a stale path (a test file deleted from
+    the baseline tree) fails every python version without naming a real
+    type error.
+    """
+    found: list[str] = []
+    for match in _MYPY_MISSING_FILE_RE.finditer(output):
+        path = match.group(1)
+        if path not in found:
+            found.append(path)
+    return found
 
 
 def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
@@ -586,11 +617,39 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     else:
         check_targets = list(targets)
 
+    # mypy aborts with exit 2 ("can't read file") when a *file* target is
+    # missing, and that fatal output matches no error line — a stale path
+    # would be reported as "FAILED but no parseable errors".  Drop only
+    # missing .py targets; directories (vllm_ascend) pass through so a
+    # missing tree still fails loudly instead of being silently skipped.
+    existing_targets: list[str] = []
+    missing_targets: list[str] = []
+    for target in check_targets:
+        p = Path(target)
+        full = p if p.is_absolute() else repo / p
+        if p.suffix == ".py" and not full.exists():
+            missing_targets.append(target)
+        else:
+            existing_targets.append(target)
+    if missing_targets:
+        ts_print(f"[pre_ci] mypy: dropping {len(missing_targets)} missing "
+                 f"target(s): {', '.join(missing_targets)}")
+    check_targets = existing_targets
+    if not check_targets:
+        ts_print("\n[pre_ci] mypy: OK (no existing targets to check)")
+        return {"violations": [], "detail": "mypy: no existing targets to check",
+                "harness_error": False}
+
     all_violations: list[str] = []
     all_output: list[str] = []
     any_failed = False
     failed_units: list[str] = []
     matched: list[str] = []
+    # Units that failed ONLY because mypy could not read a target (exit 2
+    # fatal): no adapter edit can recover them, so the flow must not retry.
+    fatal_units: set[str] = set()
+    missing_paths: set[str] = set()
+    real_filtered_issues = False
 
     # Type-check against each vllm tree: the pinned main checkout plus,
     # when available, the release-tag worktree.  The release pass catches
@@ -632,11 +691,47 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                    "--exclude", "_cann_ops_custom/"]
             if not incremental_ok:
                 cmd.append("--no-incremental")
+            unit = f"{tree_label}/{py_ver}"
+            unit_targets = list(check_targets)
             r = subprocess.run(
-                [*cmd, *check_targets],
+                [*cmd, *unit_targets],
                 cwd=str(repo), capture_output=True, text=True, env=tree_env,
             )
             output = r.stdout + "\n" + r.stderr
+            # Exit 2 + "can't read file" is a fatal with no error line: drop
+            # the named targets (they exist in neither tree of this pairing)
+            # and retry the unit once so the real verdict still surfaces.
+            if r.returncode == 2:
+                missing = _missing_mypy_paths(output)
+                if missing:
+                    doomed = set(missing)
+                    kept_targets = [t for t in unit_targets
+                                    if t not in doomed
+                                    and str(Path(t)) not in doomed]
+                    if len(kept_targets) < len(unit_targets):
+                        ts_print(f"[pre_ci] mypy [{unit}]: dropping "
+                                 f"{len(unit_targets) - len(kept_targets)} "
+                                 f"missing file(s) and retrying: "
+                                 f"{', '.join(missing)}")
+                        missing_paths.update(missing)
+                        unit_targets = kept_targets
+                        if not unit_targets:
+                            ts_print(f"[pre_ci] mypy [{unit}]: all targets "
+                                     f"missing from the worktree — skipping")
+                            continue
+                        r = subprocess.run(
+                            [*cmd, *unit_targets],
+                            cwd=str(repo), capture_output=True, text=True,
+                            env=tree_env,
+                        )
+                        output = r.stdout + "\n" + r.stderr
+            still_missing = _missing_mypy_paths(output)
+            unit_fatal = r.returncode == 2 and bool(still_missing)
+            if unit_fatal:
+                # mypy stays fatal on unreadable files: adapter retries
+                # cannot fix this unit (harness/env error).
+                missing_paths.update(still_missing)
+                fatal_units.add(unit)
             ts_print(output.strip())
             ts_print(f"[pre_ci] === mypy [{tree_label}] output end "
                      f"(py={py_ver}, exit={r.returncode}) ===")
@@ -648,6 +743,8 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 kept = [ln.strip() for ln in output.splitlines()
                         if ln.strip() and any(s in ln for s in filter_sigs)]
                 matched.extend(kept)
+                if kept:
+                    real_filtered_issues = True
                 hit = bool(kept)
                 if not kept and r.returncode not in (0, 1):
                     # mypy 0 = clean, 1 = type errors (expected noise here),
@@ -660,14 +757,15 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 hit = r.returncode != 0
             if hit:
                 any_failed = True
-                failed_units.append(f"{tree_label}/{py_ver}")
+                failed_units.append(unit)
 
     if not any_failed:
         trees_ran = "main + release" if vllm_release_path else "main"
         vers = "/".join(main_vers)
         ts_print("\n[pre_ci] mypy: OK (all python versions clean on all trees)")
         return {"violations": [],
-                "detail": f"mypy clean ({vers}, {trees_ran})"}
+                "detail": f"mypy clean ({vers}, {trees_ran})",
+                "harness_error": False}
 
     if filter_sigs is not None:
         uniq: list[str] = []
@@ -682,9 +780,19 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"  {v}")
         if len(uniq) > 20:
             ts_print(f"  ... and {len(uniq) - 20} more")
+        harness_error = (bool(failed_units)
+                         and all(u in fatal_units for u in failed_units)
+                         and not real_filtered_issues)
+        note = ""
+        if harness_error:
+            note = (f"; unrecoverable mypy fatal (can't read file: "
+                    f"{', '.join(sorted(missing_paths))})")
+            ts_print("[pre_ci] mypy: harness/env error — unrecoverable "
+                     "mypy fatal (can't read file)")
         return {"violations": uniq,
                 "detail": f"{len(uniq)} mypy issue(s) "
-                          f"({', '.join(failed_units)})"}
+                          f"({', '.join(failed_units)}){note}",
+                "harness_error": harness_error}
 
     _MYPY_ERR_RE = re.compile(r"^(.+\.py):(\d+):(?:\d+:)?\s*error:")
     seen: set[str] = set()
@@ -702,11 +810,19 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"  ... and {len(all_violations) - 20} more (see pre_ci_check.json)")
         return {"violations": all_violations,
                 "detail": f"{len(all_violations)} mypy issue(s) "
-                          f"({', '.join(failed_units)})"}
-    ts_print("\n[pre_ci] mypy: FAILED but no parseable error lines")
+                          f"({', '.join(failed_units)})",
+                "harness_error": False}
+    harness_error = (bool(failed_units)
+                     and all(u in fatal_units for u in failed_units))
+    note = ""
+    if harness_error:
+        note = (f"; unrecoverable mypy fatal (can't read file: "
+                f"{', '.join(sorted(missing_paths))})")
+    ts_print("\n[pre_ci] mypy: FAILED but no parseable error lines" + note)
     return {"violations": ["\n".join(all_output)[-2000:]],
             "detail": "mypy failed but no parseable errors "
-                      f"({', '.join(failed_units)})"}
+                      f"({', '.join(failed_units)}){note}",
+            "harness_error": harness_error}
 
 
 
@@ -764,8 +880,40 @@ def _module_binding_names(src_file: Path) -> set[str]:
     return names
 
 
+# Main-lane base-tree known broken imports, recorded once per run while the
+# ascend tree is still pristine (mirrors ut_check's base UT baseline).  The
+# baseline tree carries pre-existing violations (e.g. an import of a symbol
+# removed from the pinned release) that the harness cannot fix — it reverts
+# every tests/e2e/ edit — so a diff-only check must exempt them.
+_BASE_BROKEN_IMPORTS_FILE = WORKSPACE_DIR / "base_broken_imports.json"
+
+
+def _base_import_baseline_enabled() -> bool:
+    """MAIN2MAIN_BASE_IMPORT_BASELINE=0 restores the old (unexempted) check."""
+    return os.environ.get(
+        "MAIN2MAIN_BASE_IMPORT_BASELINE", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _load_base_broken_imports() -> set[str]:
+    """Pre-existing broken-import keys of this run's base tree.
+
+    Written by :func:`compute_base_broken_imports` at kickoff.  A missing or
+    corrupt record means "no baseline" — never an error.
+    """
+    if not _base_import_baseline_enabled():
+        return set()
+    try:
+        data = json.loads(
+            _BASE_BROKEN_IMPORTS_FILE.read_text(encoding="utf-8"))
+        return set(data.get("excluded", []))
+    except Exception:
+        return set()
+
+
 def _check_broken_imports(repo: Path, vllm_path: str | Path,
-                          vllm_release_path: str | Path | None = None) -> dict:
+                          vllm_release_path: str | Path | None = None,
+                          auto_fix: bool = True) -> dict:
     """Verify newly-added ``from vllm.X`` imports.
 
     1. Module must exist in the vllm tree (file or package dir).
@@ -779,11 +927,18 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
        cp_local_slot) crashes the whole release lane at import time
        (PRs #14517/#14580).  CI's pre-commit mypy resolves against the main
        tree only, so this is the only check that can see the class.
+
+    Violations carry a stable key (``file|kind|module|symbol``, no line
+    number — adaptation shifts lines) so the base-tree snapshot taken by
+    :func:`compute_base_broken_imports` can exempt pre-existing ones.  With
+    ``auto_fix=False`` the check is detection-only (the snapshot must not
+    modify the tree) and the baseline filter is skipped so every raw key is
+    returned.
     """
     vllm_src = Path(vllm_path) / "vllm"
     release_src = Path(vllm_release_path) / "vllm" if vllm_release_path else None
     added_lines = _get_added_lines(repo)
-    violations: list[str] = []
+    violations: list[tuple[str, str]] = []
     _indent_cache: dict[str, set[int]] = {}
 
     def _indent_width(line: str) -> int:
@@ -827,11 +982,14 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
         exists = base.with_suffix(".py").exists() or (base / "__init__.py").exists()
 
         if not exists:
-            violations.append(f"{entry['file']}:{entry['line_no']}: module not found — {line}")
+            violations.append((
+                f"{entry['file']}|module|{mod}|",
+                f"{entry['file']}:{entry['line_no']}: module not found — {line}"))
             continue
 
         has_ignore = "# type: ignore[import-not-found]" in line
-        if not has_ignore and int(entry["line_no"]) in _guarded_lines(entry["file"]):
+        if auto_fix and not has_ignore and \
+                int(entry["line_no"]) in _guarded_lines(entry["file"]):
             # Auto-fix: append the comment to the import line in the source file.
             # This is a purely mechanical fix — no logic change, no reason to
             # force an adapter retry.
@@ -860,12 +1018,81 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
                                  | _module_binding_names(rel_pkg_init))
                 for sym in symbols:
                     if sym not in release_names:
-                        violations.append(
+                        violations.append((
+                            f"{entry['file']}|symbol|{mod}|{sym}",
                             f"{entry['file']}:{entry['line_no']}: symbol '{sym}' "
                             f"not found in the pinned release vllm tree — "
-                            f"unguarded import crashes it at import time ({line})")
+                            f"unguarded import crashes it at import time ({line})"))
 
-    return {"violations": violations}
+    # Exempt violations already present in the pristine base tree (recorded
+    # at kickoff).  auto_fix=False is the snapshot itself: raw keys only.
+    baseline = _load_base_broken_imports() if auto_fix else set()
+    kept: list[str] = []
+    keys: list[str] = []
+    ignored = 0
+    for key, text in violations:
+        if key in baseline:
+            ignored += 1
+            continue
+        keys.append(key)
+        kept.append(text)
+    detail = ""
+    if ignored:
+        ts_print(f"[pre_ci] broken_imports: ignoring {ignored} pre-existing "
+                 f"baseline violation(s)")
+        detail = f"{ignored} pre-existing baseline violation(s) ignored"
+    return {"violations": kept, "keys": keys, "ignored": ignored,
+            "detail": detail}
+
+
+def compute_base_broken_imports(
+        repo: Path, vllm_path: str | Path,
+        vllm_release_path: str | Path | None = None) -> dict | None:
+    """Snapshot the pristine base tree's broken-import keys ONCE per run.
+
+    Called by the flow at kickoff, before the adapter touches anything:
+    violations already present in the base pairing are not the adaptation's
+    fault, and the harness reverts every tests/e2e/ edit, so they can never
+    be fixed here (run: step 1 burned all 5 pre_ci attempts on a
+    ``KVCacheGroup`` import that predates the adaptation).
+
+    Detection only (``auto_fix=False``) — the snapshot must not mutate the
+    working tree.  Returns the written record, or None on any failure; a
+    failed snapshot simply means no exemption.  ``MAIN2MAIN_BASE_IMPORT_
+    BASELINE=0`` disables both recording and filtering.
+    """
+    if not _base_import_baseline_enabled():
+        ts_print("[pre_ci] broken_imports: base-tree baseline disabled by "
+                 "env, skipping")
+        return None
+    vllm_path = Path(vllm_path)
+    if not (vllm_path / "vllm").exists():
+        ts_print(f"[pre_ci] broken_imports: no vllm source at {vllm_path}, "
+                 f"base-tree baseline skipped")
+        return None
+    ts_print("[pre_ci] broken_imports: snapshotting base-tree baseline ...")
+    try:
+        result = _check_broken_imports(repo, vllm_path, vllm_release_path,
+                                       auto_fix=False)
+    except Exception as exc:  # noqa: BLE001 — snapshot must never kill a run
+        ts_print(f"[pre_ci] broken_imports: base-tree baseline snapshot "
+                 f"failed: {exc}")
+        return None
+    keys = sorted(set(result.get("keys", [])))
+    record = {
+        "excluded": keys,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    try:
+        _BASE_BROKEN_IMPORTS_FILE.write_text(
+            json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        ts_print(f"[pre_ci] broken_imports: failed to write base-tree "
+                 f"baseline: {exc}")
+        return None
+    ts_print(f"[pre_ci] broken_imports: base-tree baseline written "
+             f"({len(keys)} violation(s)) -> {_BASE_BROKEN_IMPORTS_FILE}")
+    return record
 
 
 _NEW_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+(\w+)")
@@ -1089,15 +1316,18 @@ def run_check(ascend_path: str | Path, release_tag: str,
 
     if vllm_path:
         import_ok = len(imports["violations"]) == 0
+        if import_ok:
+            import_detail = "all new vllm imports resolve to existing modules"
+        else:
+            import_detail = (f"{len(imports['violations'])} broken import(s): "
+                             f"{'; '.join(imports['violations'])}")
+        if imports.get("ignored"):
+            import_detail += (f" ({imports['ignored']} pre-existing baseline "
+                              f"violation(s) ignored)")
         checks.append({
             "name": "broken_imports",
             "passed": import_ok,
-            "detail": (
-                "all new vllm imports resolve to existing modules"
-                if import_ok
-                else f"{len(imports['violations'])} broken import(s): "
-                     f"{'; '.join(imports['violations'])}"
-            ),
+            "detail": import_detail,
             "violations": imports["violations"],
         })
         if not import_ok:
@@ -1153,6 +1383,7 @@ def run_check(ascend_path: str | Path, release_tag: str,
             "detail": mypy.get("detail", ""),
             "violations": mypy.get("violations", []),
             "skipped": mypy.get("skipped", False),
+            "harness_error": mypy.get("harness_error", False),
         })
         if not mypy_ok:
             all_passed = False

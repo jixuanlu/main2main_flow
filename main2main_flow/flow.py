@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -19,7 +20,8 @@ from main2main_flow.scripts.agent.opencode_adapter import AdaptResult, run_openc
 from main2main_flow.scripts.utils import ci_config_guard
 from main2main_flow.scripts.utils.detect_commits import detect
 from main2main_flow.scripts.utils.plan_steps import emit_plan_summary, run_plan
-from main2main_flow.scripts.utils.pre_ci_check import run_check
+from main2main_flow.scripts.utils.pre_ci_check import (compute_base_broken_imports,
+                                                       run_check)
 from main2main_flow.scripts.utils.lessons import (
     persist_lessons, submit_step_lesson, submit_gate_lesson,
     submit_pre_ci_exhausted_lesson, submit_pre_ci_lesson)
@@ -570,6 +572,7 @@ class Main2MainFlow:
             self.state.interface_report_sha256 = ""
             self.state.interface_scan_failed = True
             error = f"{type(exc).__name__}: {exc}"
+            ts_print(f"[interface-scan] traceback:\n{traceback.format_exc()}")
             warning = "Interface scan unavailable; continuing original adaptation and QA without a report. " + error
             ts_print("[interface-scan] WARNING: " + warning)
             annotation = warning.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -1369,6 +1372,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             try:
                 run_git(vllm_path, "checkout", self.state.base_commit)
                 compute_base_ut_baseline(vllm_ascend_path, vllm_path)
+                compute_base_broken_imports(
+                    vllm_ascend_path, vllm_path,
+                    self.state.vllm_release_path or None)
             except Exception as exc:  # noqa: BLE001 — never kill the run here
                 ts_print(f"[analyze] base-tree UT baseline snapshot failed: {exc}")
 
@@ -2906,6 +2912,19 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 ts_print(f"[ai_analysis] {step_id}: pre_ci FAILED ({len(failures)} check(s)):")
                 for f in failures:
                     ts_print(f"  {f}")
+                # Harness/env errors (e.g. an unrecoverable mypy fatal whose
+                # target does not exist in this baseline tree) are not
+                # fixable by the adapter: retrying it would burn the next
+                # 4 full pre_ci rounds for nothing.
+                failed_checks = [c for c in check_result.get("checks", [])
+                                 if not c["passed"]]
+                if failed_checks and all(
+                        c.get("harness_error", False) for c in failed_checks):
+                    ts_print(f"[ai_analysis] {step_id}: pre_ci failed on "
+                             f"harness/env error; retrying the adapter cannot "
+                             f"fix it — stopping the pre_ci retry loop")
+                    pre_ci_passed = False
+                    break
             else:
                 error_logs = []
                 ts_print(f"[ai_analysis] {step_id}: pre_ci passed on attempt {attempt}")
