@@ -103,7 +103,9 @@ pre-change behavior from memory.
   `main2main_flow/scripts/utils/release_ut_baseline.json` (release-lane UT
   known-failure baseline) and `main2main_flow/test_policy.json` (e2e case
   scope). Editing test scope or pass/fail leniency to make a check green is
-  tampering, not fixing — fix the `vllm_ascend/` code instead. Your only
+  tampering. This does NOT put `tests/ut/` off-limits: when the upstream
+  contract change makes a `tests/ut` assertion (or its mocks) stale, updating
+  that assertion IS part of the adaptation — see the UT rules below. Your only
   write targets are {ascend_path} and the output paths this prompt names.
 - Do NOT run git add, git commit, git reset, or git checkout in vllm-ascend
 - Use `vllm_version_is("{release_tag}")` for version boundaries — never `hasattr` or `try/except`
@@ -172,7 +174,13 @@ pre-change behavior from memory.
   MAY be grepped/section-read when a violation's excerpt was truncated —
   that log exists precisely for you
 - Do NOT treat ModuleNotFoundError or missing NPU/GPU from local commands as adaptation failures
-- **NEVER modify anything under tests/e2e/ — E2E test cases (assertions, golden values, parametrizations) are frozen.** Edits there are automatically reverted and the attempt is voided; adapt the `vllm_ascend/` source instead. (`tests/ut/` MAY be adapted per the UT rules below.)
+- **NEVER modify anything under tests/e2e/ — E2E test cases (assertions, golden values, parametrizations) are frozen.** Edits there are automatically reverted and the attempt is voided; adapt the `vllm_ascend/` source instead. `tests/ut/` is different: when this step's upstream contract change makes an assertion or mock stale, updating it is REQUIRED, not optional (see the UT rules below).
+- **"matched the known baseline (not blocking)" is not a verdict that a
+  failure is unrelated to this step.** It only means the run will not fail on
+  it. If the failing test exercises a contract this step changed, the failure
+  is yours: fix the source and/or the `tests/ut` assertion. Leaving it because
+  the gate would not block is how a step burns its whole retry budget — and
+  the identical tree you re-emit will be handed straight back to you.
 
 ## Mainline-continuity rules (MANDATORY — check before editing)
 
