@@ -22,6 +22,7 @@ from main2main_flow.scripts.utils.detect_commits import detect
 from main2main_flow.scripts.utils.plan_steps import emit_plan_summary, run_plan
 from main2main_flow.scripts.utils.pre_ci_check import (compute_base_broken_imports,
                                                        compute_base_mypy_issues,
+                                                       reset_base_snapshots,
                                                        run_check)
 from main2main_flow.scripts.utils.lessons import (
     persist_lessons, submit_step_lesson, submit_gate_lesson,
@@ -1303,6 +1304,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
     def analyze_commit_and_plan_step(self) -> Literal["HasCommit", "HasNoCommit"]:
         vllm_path = Path(self.state.vllm_path)
         vllm_ascend_path = Path(self.state.vllm_ascend_path)
+
+        # The workspace outlives a single job (the workflow only cleans
+        # /tmp/main2main), so drop any snapshot a previous run recorded
+        # before the checks below can read it.  The kickoff re-records one.
+        reset_base_snapshots()
 
         # generate detect.json in workspace
         result, has_commit = detect(vllm_path, vllm_ascend_path,

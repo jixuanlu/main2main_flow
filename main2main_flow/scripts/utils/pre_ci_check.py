@@ -457,6 +457,15 @@ _BASE_MYPY_ISSUES_FILE = WORKSPACE_DIR / "base_mypy_issues.json"
 _MYPY_ISSUE_RE = re.compile(r"^(.+\.py):(\d+):(?:\d+:)?\s*error:\s*(.*)$")
 
 
+def _discard_base_snapshot(path: Path, label: str) -> None:
+    """Remove a stale kickoff snapshot before deciding whether to re-record one."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        ts_print(f"[pre_ci] {label}: failed to remove stale snapshot "
+                 f"{path}: {exc}")
+
+
 def _base_mypy_baseline_enabled() -> bool:
     """MAIN2MAIN_BASE_MYPY_BASELINE=0 restores the strict (no-ratchet) gate."""
     return os.environ.get(
@@ -911,6 +920,8 @@ def compute_base_mypy_issues(
     if not _base_mypy_baseline_enabled():
         ts_print("[pre_ci] mypy: base-tree baseline disabled by env, skipping")
         return None
+    # Never let a snapshot from an earlier run outlive the tree it measured.
+    _discard_base_snapshot(_BASE_MYPY_ISSUES_FILE, "mypy")
     vllm_path = Path(vllm_path)
     if not (vllm_path / "vllm").exists():
         ts_print(f"[pre_ci] mypy: no vllm source at {vllm_path}, "
@@ -1011,6 +1022,19 @@ def _module_binding_names(src_file: Path) -> set[str]:
 # removed from the pinned release) that the harness cannot fix — it reverts
 # every tests/e2e/ edit — so a diff-only check must exempt them.
 _BASE_BROKEN_IMPORTS_FILE = WORKSPACE_DIR / "base_broken_imports.json"
+_BASE_SNAPSHOT_FILES = (_BASE_MYPY_ISSUES_FILE, _BASE_BROKEN_IMPORTS_FILE)
+
+
+def reset_base_snapshots() -> None:
+    """Delete both kickoff snapshots so a run cannot inherit a stale one.
+
+    MAIN2MAIN_WORKSPACE is outside the workflow's ``/tmp/main2main`` cleanup,
+    so on a reused runner an exemption list recorded against a different tree
+    (e.g. the experiment baseline) would otherwise survive into a production
+    run and weaken the gate.
+    """
+    for path in _BASE_SNAPSHOT_FILES:
+        _discard_base_snapshot(path, "base snapshot")
 
 
 def _base_import_baseline_enabled() -> bool:
@@ -1190,6 +1214,8 @@ def compute_base_broken_imports(
         ts_print("[pre_ci] broken_imports: base-tree baseline disabled by "
                  "env, skipping")
         return None
+    # Never let a snapshot from an earlier run outlive the tree it measured.
+    _discard_base_snapshot(_BASE_BROKEN_IMPORTS_FILE, "broken_imports")
     vllm_path = Path(vllm_path)
     if not (vllm_path / "vllm").exists():
         ts_print(f"[pre_ci] broken_imports: no vllm source at {vllm_path}, "
