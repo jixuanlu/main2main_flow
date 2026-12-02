@@ -867,10 +867,21 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
 
         baseline_note = ""
         if baseline_violations:
-            baseline_note = (f"; {len(baseline_violations)} failure(s) "
-                             f"matched the known baseline (not blocking)")
-            ts_print(f"[pre_ci] ut: {len(baseline_violations)} failure(s) "
-                     f"matched the known baseline (not blocking)")
+            # Print the baseline-matched failures as their OWN list with a
+            # distinct tag.  The old one-line count buried them: a step whose
+            # real failures happened to be on the base-tree snapshot looked
+            # like "nothing to fix", and the blocking list was the only thing
+            # anyone read (run 46793333353's engram failures were misread as
+            # "known baseline, not ours").
+            baseline_note = (f"; {len(baseline_violations)} baseline-matched "
+                             f"(not blocking)")
+            ts_print(f"\n[pre_ci] ut: {len(baseline_violations)} failure(s) "
+                     f"matched the known baseline (not blocking):")
+            for v in baseline_violations[:20]:
+                ts_print(f"  [baseline] {v.splitlines()[0]}")
+            if len(baseline_violations) > 20:
+                ts_print(f"  ... and {len(baseline_violations) - 20} more "
+                         f"baseline-matched")
 
         failed_nodes = sorted(set(main_failed_nodes))
         if all_files_clean:
@@ -881,13 +892,14 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     "log_path": str(log_path),
                     "venv_python": str(venv_python) if venv_dir else "",
                     "failed_nodes": failed_nodes}
-        ts_print(f"\n[pre_ci] ut: {len(all_violations)} failure(s):")
+        ts_print(f"\n[pre_ci] ut: {len(all_violations)} NEW failure(s) "
+                 f"(blocking):")
         for v in all_violations[:20]:
             ts_print(f"  {v}")
         if len(all_violations) > 20:
             ts_print(f"  ... and {len(all_violations) - 20} more")
         return {"violations": all_violations,
-                "detail": f"{len(all_violations)} UT failure(s): "
+                "detail": f"{len(all_violations)} new UT failure(s): "
                           + "; ".join(details) + baseline_note,
                 "log_path": str(log_path),
                 "venv_python": str(venv_python) if venv_dir else "",

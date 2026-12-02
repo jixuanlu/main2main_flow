@@ -415,12 +415,39 @@ ZERO_PROGRESS_PRE_CI_WARNING = """\
 [fatal-warning] pre_ci fix round {round}: the working-tree diff is byte-identical to
 the tree the previous pre_ci round already tested and failed (sha {sha}).
 
-Re-running identical code can only reproduce the identical format/mypy/UT
-result. Fix the reported violations in the source code — a retry that
-changes nothing will fail the step immediately.
+Your previous attempt changed nothing, so the identical format/mypy/UT result
+came back. Re-running identical code can only reproduce it.
+
+The diff that produced this result is attached in the next error block. Before
+editing anything:
+
+1. Walk that diff hunk by hunk and write, for EACH hunk, which reported
+   violation it was meant to fix and why it did not fix it (or why you believe
+   that violation is not this step's to fix). A hunk you cannot justify this
+   way is dead weight — delete it and fix the violation it claimed to address.
+2. If a violation is caused by the upstream contract change in this step, fix
+   it — including updating a `tests/ut/` assertion (or mock) whose contract
+   went stale. "matched the known baseline (not blocking)" only means the run
+   will not fail on it; it is NOT evidence that the failure is unrelated.
+3. Change the code so at least one reported violation is actually fixed.
+
+This is identical round {same}/{limit}. At {limit} consecutive identical
+rounds the step fails immediately.
 
 --- pre_ci failure details follow ---
 """
+
+# Consecutive byte-identical pre_ci retries tolerated before the step is
+# abandoned.  3 (was 2): the first two identical rounds push the previous
+# diff back with a per-hunk justification demand — a real chance to break the
+# loop — and only the third proves the adapter cannot.  Two rounds treated a
+# single transient no-op as terminal (run 46793333353 step-2).
+_MAX_PRE_CI_SAME_TREE_ROUNDS = 3
+
+# Cap on the previous-diff file handed back to the adapter.  The prompt's
+# per-file inline budget is 24KB, so a larger file would be truncated anyway;
+# keeping the head (the hunks) is what the justification pass needs.
+_PREV_DIFF_INLINE_LIMIT = 20000
 
 # e2e retry budget per step: attempt 0 is the first adaptation, every retry
 # is one fix round.  Raised 3 -> 5 on 2026-10-30 only because fix rounds no
@@ -2738,10 +2765,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         review_passed = False
         # Zero-progress guard state for the pre_ci fix loop (mirror of the
         # e2e loop's guard in process_steps): sha of the tree the last
-        # pre_ci round failed on, and whether an unchanged retry was
-        # already warned about.
+        # pre_ci round failed on, and how many consecutive identical retries
+        # have been seen since the tree last changed.
         pre_ci_failed_sha = ""
-        pre_ci_noop_warned = False
+        pre_ci_same_tree_rounds = 0
         # Last failing pre_ci result — feeds the pre_ci-recovery lesson.
         last_failed_check: dict | None = None
         # UT failure count per attempt — the exhaustion lesson's convergence
@@ -2847,35 +2874,60 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # Zero-progress guard (mirror of the e2e guard in process_steps):
             # a retry that reproduces the exact tree the previous pre_ci
             # round already failed can only reproduce the same failure.
-            # First identical tree: warn the adapter and re-analyze WITHOUT
-            # burning another full format+mypy+UT round (run 33944487577
-            # step-7 burned 3 full rounds on a thrashing adapter).  Second:
-            # give up.
+            # Identical rounds push the previous diff back and demand a
+            # per-hunk justification (a real chance to break the loop);
+            # only after _MAX_PRE_CI_SAME_TREE_ROUNDS consecutive identical
+            # trees is the step abandoned (run 46793333353 step-2: the 5th
+            # retry reproduced the 4th tree exactly).
             if attempt > 1 and pre_ci_failed_sha:
                 tree_sha = self._working_tree_diff_sha(ascend_path)
                 if tree_sha and tree_sha == pre_ci_failed_sha:
+                    pre_ci_same_tree_rounds += 1
                     warn_path = step_dir / "zero-progress-pre-ci-warning.txt"
                     warn_path.parent.mkdir(parents=True, exist_ok=True)
-                    if pre_ci_noop_warned:
+                    if pre_ci_same_tree_rounds >= _MAX_PRE_CI_SAME_TREE_ROUNDS:
                         ts_print(f"[ai_analysis] {step_id}: pre_ci fix attempt "
-                                 f"made no diff change again ({tree_sha[:12]}) "
-                                 f"— same tree cannot pass the same checks, "
-                                 f"giving up")
+                                 f"made no diff change for "
+                                 f"{pre_ci_same_tree_rounds} consecutive "
+                                 f"round(s) ({tree_sha[:12]}) — same tree "
+                                 f"cannot pass the same checks, giving up")
                         error_logs = [str(warn_path)] + list(error_logs)
                         pre_ci_passed = False
                         break
+                    # Hand the previous attempt's own diff back so the adapter
+                    # can justify (or delete) each hunk instead of re-emitting
+                    # it.  No extra LLM call — the file rides along in the
+                    # next adapter prompt's error content.
+                    prev_diff_path = (step_dir
+                                      / "zero-progress-previous-diff.patch")
+                    prev_diff = run_git(ascend_path, "diff", "HEAD")
+                    if len(prev_diff) > _PREV_DIFF_INLINE_LIMIT:
+                        prev_diff = (
+                            prev_diff[:_PREV_DIFF_INLINE_LIMIT]
+                            + "\n...[truncated — read the rest with "
+                              f"`git -C {ascend_path} diff HEAD`]...\n")
+                    prev_diff_path.write_text(
+                        "# The working-tree diff that produced the SAME "
+                        "failing pre_ci result (vs HEAD).\n"
+                        "# Justify every hunk before editing; see the "
+                        "fatal-warning above.\n\n" + prev_diff,
+                        encoding="utf-8")
                     warn_path.write_text(
                         ZERO_PROGRESS_PRE_CI_WARNING.format(
-                            round=attempt, sha=tree_sha[:12]),
+                            round=attempt, sha=tree_sha[:12],
+                            same=pre_ci_same_tree_rounds,
+                            limit=_MAX_PRE_CI_SAME_TREE_ROUNDS),
                         encoding="utf-8")
-                    error_logs = [str(warn_path)] + list(error_logs)
-                    pre_ci_noop_warned = True
+                    error_logs = ([str(warn_path), str(prev_diff_path)]
+                                  + list(error_logs))
                     ts_print(f"[ai_analysis] {step_id}: pre_ci fix attempt "
                              f"changed nothing (tree {tree_sha[:12]} already "
-                             f"tested and failed) — re-analyzing with a "
-                             f"warning, no pre_ci")
+                             f"tested and failed, round "
+                             f"{pre_ci_same_tree_rounds}/"
+                             f"{_MAX_PRE_CI_SAME_TREE_ROUNDS}) — re-analyzing "
+                             f"with the previous diff, no pre_ci")
                     continue
-                pre_ci_noop_warned = False
+                pre_ci_same_tree_rounds = 0
 
             # pre_ci: mechanical checks (version, format, imports, temp files)
             # vllm_release_path adds the release-lane passes: mypy against
@@ -2913,7 +2965,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 # Record the failing tree for the zero-progress guard; a new
                 # failing tree restarts the warn cycle.
                 pre_ci_failed_sha = self._working_tree_diff_sha(ascend_path)
-                pre_ci_noop_warned = False
+                pre_ci_same_tree_rounds = 0
                 failures = []
                 for check in check_result.get("checks", []):
                     if not check["passed"]:
