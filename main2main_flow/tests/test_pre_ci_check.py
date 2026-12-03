@@ -70,7 +70,8 @@ def test_run_check_without_vllm_path_skips_mypy_ut(monkeypatch, tmp_path: Path) 
     assert result["all_passed"] is True
     assert called == []
     assert [c["name"] for c in result["checks"]] == [
-        "version_strings", "temp_files", "format", "maintainability",
+        "version_strings", "temp_files", "torch_import_health",
+        "format", "maintainability",
         "release_lane"]
 
 

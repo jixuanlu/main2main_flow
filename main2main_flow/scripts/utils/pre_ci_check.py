@@ -1580,6 +1580,134 @@ def _check_maintainability(added_lines: list[dict[str, str]]) -> dict:
     return {"violations": [], "advisories": advisories, "detail": detail}
 
 
+# ---------------------------------------------------------------------------
+# torch import probe
+#
+# Version-agnostic by design: no hard-coded "2.11/2.14" table to maintain.
+# The probe asks the environment itself — can it import what the upstream
+# vllm code imports?  If a pin bump breaks an import (e.g. torch._opaque_base
+# that only some builds ship), this fails in seconds instead of surfacing
+# after a 40-minute e2e run, and the broken pins are recorded so the same
+# version is not retried within the run.
+# ---------------------------------------------------------------------------
+_PROBE_MODULES = ("torch", "torch_npu")
+
+_PIN_RE = re.compile(
+    r"^\s*(torch|torch-npu|torchvision|torchaudio)\s*==\s*([0-9][^\s#]*)",
+    re.MULTILINE,
+)
+
+_PIN_BLACKLIST_FILE = "torch_pin_blacklist.json"
+
+
+def _probe_python() -> str:
+    """Interpreter used for the import probe.
+
+    ``MAIN2MAIN_PROBE_PYTHON`` overrides (e2e may run in a different venv);
+    otherwise the interpreter running this check is used — in CI both pre-CI
+    and e2e share the same system python (UV_SYSTEM_PYTHON=1).
+    """
+    return os.environ.get("MAIN2MAIN_PROBE_PYTHON") or sys.executable
+
+
+def _torch_import_probe(vllm_path: str | Path | None = None) -> dict:
+    """Import torch / torch_npu (and upstream torch_utils) in a subprocess."""
+    mods = list(_PROBE_MODULES)
+    if vllm_path:
+        mods.append("vllm.utils.torch_utils")
+    script = (
+        "import importlib\n"
+        f"for m in {mods!r}:\n"
+        "    importlib.import_module(m)\n"
+        "print('probe-ok')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [_probe_python(), "-c", script],
+            capture_output=True, text=True, timeout=180,
+            env={**os.environ, "PYTHONWARNINGS": "ignore"},
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "import probe timed out after 180s"}
+    except OSError as exc:
+        return {"ok": False, "error": f"import probe could not start: {exc}"}
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-8:]
+        return {"ok": False, "error": "\n".join(tail)}
+    return {"ok": True, "error": ""}
+
+
+def _read_pins(text: str) -> dict[str, str]:
+    return {m.group(1): m.group(2) for m in _PIN_RE.finditer(text)}
+
+
+def _pin_blacklist_path() -> Path:
+    return WORKSPACE_DIR / _PIN_BLACKLIST_FILE
+
+
+def _load_pin_blacklist() -> dict[str, list[str]]:
+    """Versions whose import probe already failed in THIS run.
+
+    Scoped to the run via WORKSPACE_DIR (rmtree'd between runs), so a
+    version blacklisted today does not block a future run once the image or
+    torch-npu catches up.
+    """
+    try:
+        data = json.loads(_pin_blacklist_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {k: list(v) for k, v in data.items() if isinstance(v, list)}
+
+
+def _record_pin_blacklist(pins: dict[str, str]) -> None:
+    data = _load_pin_blacklist()
+    for pkg, ver in pins.items():
+        data.setdefault(pkg, [])
+        if ver not in data[pkg]:
+            data[pkg].append(ver)
+    try:
+        _pin_blacklist_path().write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        ts_print(f"[pre_ci] could not persist pin blacklist: {exc}")
+
+
+def _check_torch_import_health(repo: Path,
+                               vllm_path: str | Path | None = None) -> dict:
+    """Fail when the environment cannot import what upstream vllm imports.
+
+    Skipped when there is no upstream vllm tree to probe (static-only runs and
+    unit tests), or when explicitly disabled via
+    ``MAIN2MAIN_SKIP_IMPORT_PROBE=1``.
+    """
+    if os.environ.get("MAIN2MAIN_SKIP_IMPORT_PROBE") == "1":
+        return {"passed": True, "detail": "import probe disabled by env",
+                "violations": []}
+    if not vllm_path or not Path(vllm_path).exists():
+        return {"passed": True, "detail": "import probe skipped (no vllm tree)",
+                "violations": []}
+
+    probe = _torch_import_probe(vllm_path)
+    if probe["ok"]:
+        return {"passed": True, "detail": "torch/torch_npu/vllm imports OK",
+                "violations": []}
+
+    cur_pins: dict[str, str] = {}
+    for name in ("requirements.txt", "pyproject.toml"):
+        try:
+            cur_pins.update(_read_pins((repo / name).read_text(encoding="utf-8")))
+        except OSError:
+            continue
+    _record_pin_blacklist(cur_pins)
+    return {
+        "passed": False,
+        "detail": ("import probe failed on the current environment; "
+                   "current torch pins recorded as unusable for this run"),
+        "violations": [probe["error"]],
+        "pins": cur_pins,
+    }
+
+
 def run_check(ascend_path: str | Path, release_tag: str,
               vllm_path: str | Path | None = None,
               vllm_release_path: str | Path | None = None,
@@ -1657,6 +1785,16 @@ def run_check(ascend_path: str | Path, release_tag: str,
         "violations": temps["violations"],
     })
     if not temp_ok:
+        all_passed = False
+
+    probe = _check_torch_import_health(repo, vllm_path)
+    checks.append({
+        "name": "torch_import_health",
+        "passed": probe["passed"],
+        "detail": probe["detail"],
+        "violations": probe["violations"],
+    })
+    if not probe["passed"]:
         all_passed = False
 
     if vllm_path:
