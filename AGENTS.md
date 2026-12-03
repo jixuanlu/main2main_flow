@@ -42,7 +42,7 @@ Both repos must be real git checkouts (or HTTPS URLs that will be cloned into `w
 
 ## workspace/ is volatile
 
-`initialize` **deletes and recreates** `workspace/` on every run. Never put anything there you want to keep. All step artifacts (`workspace/steps/<step-id>/upstream.patch`, `step_summary.md`, `step_target.patch`, `opencode.log`, `opencode_raw.jsonl`, `tests/round-*-result.json`, `pre_ci_check.json`) live under it. Filenames are centralised as constants in `scripts/utils/utils.py` — reuse them, don't hardcode strings.
+`initialize` **deletes and recreates** `workspace/` on every run. Never put anything there you want to keep. All step artifacts (`workspace/steps/<step-id>/upstream.patch`, `step_summary.md`, `step_target.patch`, `opencode.log`, `opencode_raw.jsonl`, `tests/round-*-result.json`, `pre_ci_check.json`, `pre_ci-round-<n>.json`, `tree-events.md`, `format-autofix.md`) live under it. Filenames are centralised as constants in `scripts/utils/utils.py` — reuse them, don't hardcode strings.
 
 ## State & path constants
 
@@ -80,6 +80,23 @@ Inside `_ai_analysis`, the attempt loop (up to 3×):
 2. `run_check` — per-step pre-CI: version_strings, temp_files, broken_imports, format, and (when a vllm checkout is available) mypy + CPU-UT
 3. **adapter-qa** — independent AI review (separate opencode session, no generator context)
 4. All pass → break. Any fail → retry with **adapter-fix** (role=adapter-fix, with error_logs inlined).
+
+**Tree durability** (run 46925603949: 0/4 steps, no PR): `format.sh ci`
+runs pre-commit `--fix` hooks BEFORE mypy, so a GREEN `format` check can
+still have rewritten the adapter's own hunks — mypy/UT then verify a tree
+the adapter never produced.  The tell was ruff `B010` rewriting
+`setattr(mod, "OpaqueBase", X)` back to `mod.OpaqueBase = X` on all 5
+attempts (same two `[attr-defined]` errors each round).  `_ai_analysis`
+now diffs the tree sha before/after `run_check` and records
+`check-rewrite` events plus A→B→A `tree-rollback` events (a repeated sha
+that is NOT the previous attempt's), writes `tree-events.md` +
+`format-before.patch`/`format-after.patch`/`format-autofix.md` into the
+step dir, attaches them to the failing attempt's `error_logs`, and the
+exhausted lesson names a rewrite as "not a contract gap" instead of
+telling the next run to "reuse the shrinking trajectory".  The durable
+shapes (`obj.__dict__["CONST"] = value`, `ModuleType` + `__dict__`, a
+`vllm_version_is` branch) are documented in `common-pitfalls.md` and
+`adapter/SKILL.md`.
 
 Every e2e run (per-step, gate, release smoke) uses the same ROLLING
 scheduler by default (2026-09-16): a suite launches the moment enough

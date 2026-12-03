@@ -338,10 +338,24 @@ def submit_pre_ci_lesson(vllm_report_path: str, step_id: str,
                     keywords=keywords, example=example)
 
 
+def _tree_event_kind(tree_events: list[dict] | None) -> str:
+    """Strongest tree anomaly seen across the pre_ci attempts ("" if none).
+
+    ``check-rewrite`` wins over ``regression``: a check rewriting the tree is
+    the cause, a regression to an earlier sha is usually its symptom.
+    """
+    kinds = {ev.get("kind") for ev in (tree_events or []) if ev.get("kind")}
+    for kind in ("check-rewrite", "tree-rollback"):
+        if kind in kinds:
+            return kind
+    return ""
+
+
 def submit_pre_ci_exhausted_lesson(vllm_report_path: str, step_id: str,
                                    check_result: dict | None,
                                    ut_failures_per_attempt: list[int],
-                                   release_tag: str = "") -> None:
+                                   release_tag: str = "",
+                                   tree_events: list[dict] | None = None) -> None:
     """Record a lesson when the pre_ci budget ran out WITHOUT recovery.
 
     Every round re-analyzes the same upstream commit from zero, even when
@@ -351,6 +365,15 @@ def submit_pre_ci_exhausted_lesson(vllm_report_path: str, step_id: str,
     family).  Recording the trajectory + remaining failures lets the next
     run start from that evidence instead of re-deriving it.  Called by
     flow._ai_analysis right before the exhausted-exit revert.
+
+    ``tree_events`` is the per-attempt durability evidence the flow collects
+    (``check-rewrite`` when a pre_ci check rewrote the adapter's hunks,
+    ``tree-rollback`` when an attempt reproduced an earlier attempt's tree).  It
+    decides the title/root cause: a rewrite is NOT "budget exhausted
+    mid-convergence" — the fix was correct and got undone, and telling the
+    next run to "reuse the shrinking trajectory" sends it down the same dead
+    end (run 46925603949 recorded exactly that wrong lesson: ruff B010
+    reverted a `setattr`-based mypy fix on all 5 rounds).
     """
     if not vllm_report_path or not check_result:
         return
@@ -376,33 +399,99 @@ def submit_pre_ci_exhausted_lesson(vllm_report_path: str, step_id: str,
     remaining_files = sorted({
         v.split(":")[0] for v in violations if v and ":" in v
     })[:5]
-    title = f"{step_id}: pre_ci exhausted — converging, reuse prior progress"
+    event_kind = _tree_event_kind(tree_events)
     symptom = (f"pre_ci never passed ({', '.join(failed_names)}); "
                f"UT failures per attempt: {traj}; "
                f"remaining: {len(violations)} violation(s)"
                + (f" in {', '.join(remaining_files)}" if remaining_files
+                  else "")
+               + (f"; tree events: {event_kind} — the adapter's tree did not "
+                  f"survive the checks (see tree-events.md)" if event_kind
                   else ""))
     if _release_lane_hit(checks, release_tag):
         symptom += (f"; release lane affected (vllm@{release_tag}) — fix "
                     "the release branch, do not revert the main path")
-    root_cause = (
-        "Budget exhausted mid-convergence: the shrinking failure "
-        "trajectory means the contract mapping is correct and only the "
-        "tail of one family is left — usually test-side constructions "
-        "still using the old signature.")
-    fix_guidance = [
-        "This family was CLOSE — the trajectory shrank every attempt. "
-        "Start from the remaining failure list, do NOT re-analyze the "
-        "upstream commit from scratch",
-        "Read the FULL tracebacks in the pre_ci UT log (log_path in "
-        "pre_ci_check.json) and grep the OLD symbol to zero references "
-        "in vllm_ascend AND tests/ut — leftover test-side constructions "
-        "are the usual last failures",
-        "Keep every edited line <=120 chars and mypy-clean WHILE fixing "
-        "UT: a format/mypy regression burns a whole attempt (run "
-        "34078835752 attempt-2: 24 format lines + 4 mypy issues after a "
-        "clean attempt-1)",
-    ]
+    # Did the failing set actually shrink, or was it flat/oscillating?  The
+    # "reuse the shrinking trajectory" advice is only true when it did shrink.
+    monotone = (len(ut_failures_per_attempt) >= 2
+                and all(b <= a for a, b in zip(ut_failures_per_attempt,
+                                               ut_failures_per_attempt[1:])))
+    if event_kind == "check-rewrite":
+        title = (f"{step_id}: pre_ci exhausted — a check rewrote the fix "
+                 f"(not a contract gap)")
+        root_cause = (
+            "The fix was not wrong, it was not DURABLE: a pre_ci check "
+            "rewrote the working tree between the adapter's return and the "
+            "statics that follow. format.sh runs pre-commit with --fix hooks, "
+            "and ruff B010 rewrites `setattr(obj, \"CONST\", value)` back into "
+            "`obj.CONST = value` — re-introducing the mypy [attr-defined] the "
+            "adapter had just silenced. mypy/UT then verify the rewritten "
+            "tree, so every round reports the same errors until the budget "
+            "runs out.")
+        fix_guidance = [
+            "Choose a shape BOTH checks accept: `obj.__dict__[\"CONST\"] = "
+            "value`, `ModuleType(...)` with `__dict__.update({\"CONST\": "
+            "value})`, or a `vllm_version_is` guarded branch at the call "
+            "site — never `setattr(obj, \"CONST\", value)` to dodge mypy",
+            "Read tree-events.md + format-autofix.md in the step dir: they "
+            "hold the before/after hunks the fix hooks rewrote and name the "
+            "hook. Do NOT re-analyze the upstream commit — the mapping was "
+            "already right",
+            "A green `format` check does NOT mean the tree is unchanged: "
+            "\"auto-fixed on first run\" means a hook rewrote it",
+        ]
+    elif event_kind == "tree-rollback":
+        title = (f"{step_id}: pre_ci exhausted — the tree regressed to an "
+                 f"earlier round's diff")
+        root_cause = (
+            "An attempt reproduced an EARLIER attempt's tree byte-for-byte "
+            "(tree-events.md): an intervening round's edits were undone before "
+            "the next attempt ran. That is a working-tree rewrite/rollback, "
+            "not an adapter that stopped converging.")
+        fix_guidance = [
+            "Read tree-events.md: it names the attempts that produced "
+            "identical trees, and format-autofix.md names the hook that "
+            "rewrote the adapter's hunks",
+            "Do not re-emit the same shape: use the durable form "
+            "(`obj.__dict__[...]`, `__dict__.update(...)`, or a "
+            "version-guarded branch) and confirm with `git diff` that it "
+            "survived `format.sh`",
+        ]
+    elif ut_failures_per_attempt and not monotone:
+        title = f"{step_id}: pre_ci exhausted — the failing set never shrank"
+        root_cause = (
+            "Budget exhausted WITHOUT convergence: the per-attempt failure "
+            "counts (" + traj + ") did not shrink, so this is not \"the tail "
+            "of one family\" — the same shapes kept failing, or a check "
+            "rewrote the fix between rounds.")
+        fix_guidance = [
+            "Do not resume from the previous diff as if it were converging: "
+            "re-read the failing check output and change the SHAPE, not the "
+            "details",
+            "Check lint durability before re-writing: `setattr(obj, "
+            "\"CONST\", value)` is rewritten back by ruff B010, and a "
+            "`# type: ignore` only hides the real [attr-defined] contract gap",
+        ]
+    else:
+        title = f"{step_id}: pre_ci exhausted — converging, reuse prior progress"
+        root_cause = (
+            "Budget exhausted mid-convergence: the shrinking failure "
+            "trajectory means the contract mapping is correct and only the "
+            "tail of one family is left — usually test-side constructions "
+            "still using the old signature.")
+        fix_guidance = [
+            "This family was CLOSE — the trajectory shrank every attempt. "
+            "Start from the remaining failure list, do NOT re-analyze the "
+            "upstream commit from scratch",
+            "Read the FULL tracebacks in the pre_ci UT log (log_path in "
+            "pre_ci_check.json) and grep the OLD symbol to zero references "
+            "in vllm_ascend AND tests/ut — leftover test-side constructions "
+            "are the usual last failures",
+            "Keep every edited line <=120 chars and mypy-clean WHILE fixing "
+            "UT: a format/mypy regression burns a whole attempt (run "
+            "34078835752 attempt-2: 24 format lines + 4 mypy issues after a "
+            "clean attempt-1)",
+        ]
     example = error_text[:400]
     _submit_via_mcp(report_dir, title=title, symptom=symptom,
                     root_cause=root_cause, fix_guidance=fix_guidance,

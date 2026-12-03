@@ -54,6 +54,7 @@ from main2main_flow.scripts.utils.utils import (
     UpgradeCompleted, UpgradeFailed, UpgradePartial,
     HasCommit, HasNoCommit, resolve_path, WORKSPACE_DIR, DETECT_FILE, STEPS_FILE, FINAL_SUMMARY_FILE, FINAL_TARGET_PATCH_FILE,
     STEPS_DIR, VLLM_GIT_PATCH_FILE, VLLM_GIT_CHANGED_FILES, PRE_CI_CHECK_FILE,
+    PRE_CI_TREE_EVENTS_FILE,
     EACH_STEP_SUMMARY_FILE, EACH_STEP_TARGET_PATCH_FILE, EACH_STEP_CODE_STRUCTURE_GUIDE_FILE, ADAPTER_QA_FILE,
     FINAL_CODE_STRUCTURE_GUIDE_FILE, GENERATED_ARTIFACT_DIRS, run_git, ts_print,
     GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE, FINAL_STATUS_FILE, INTERFACE_RUN_DIR,
@@ -1609,6 +1610,61 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             return ""
         return hashlib.sha256(diff.encode("utf-8", "replace")).hexdigest()
 
+    def _write_pre_ci_tree_events(self, step_dir: Path,
+                                  events: list[dict]) -> Path | None:
+        """Persist the accumulated tree-mutation evidence for this step.
+
+        Returns the artifact path, or None when nothing was detected.  The file
+        is rewritten on every attempt so it always carries the full history,
+        and it is attached to the adapter's error content on a failing round —
+        without it the adapter re-emits a fix that a `--fix` hook already
+        reverted (run 46925603949: ruff B010 rewrote
+        `setattr(mod, "OpaqueBase", X)` back to `mod.OpaqueBase = X` on every
+        round and mypy re-reported the same two `[attr-defined]` errors until
+        the pre_ci budget ran out with 0 steps done → no PR).
+        """
+        if not events:
+            return None
+        lines = [
+            "# pre_ci tree events — the adapter's tree did not survive the checks",
+            "",
+            "`format.sh ci` runs pre-commit with `--fix` hooks, so a GREEN",
+            "`format` check can still have rewritten the working tree. mypy/UT",
+            "then verify the rewritten tree, not the adapter's one — when the",
+            "rewrite lands on the adapter's own hunks the fix is silently gone",
+            "and the next round looks like a no-progress retry.",
+            "",
+            "Shape BOTH checks accept: never `setattr(obj, \"CONST\", value)`",
+            "to dodge mypy — ruff `B010` (enabled by vllm-ascend's",
+            "`[tool.ruff.lint] select = [\"B\", ...]`) rewrites it back to",
+            "`obj.CONST = value` with `--fix`. Use `obj.__dict__[\"CONST\"] =",
+            "value`, `ModuleType(...)` with `__dict__.update({...})`, or a",
+            "`vllm_version_is` guarded branch at the call site.",
+            "",
+        ]
+        for ev in events:
+            lines.append(f"## attempt {ev.get('attempt')} — {ev.get('kind')}")
+            lines.append("")
+            lines.append(str(ev.get("detail", "")))
+            if ev.get("files"):
+                lines.append("")
+                lines.append("rewritten file(s): "
+                             + ", ".join(f"`{p}`" for p in ev["files"]))
+            if ev.get("hooks"):
+                lines.append("")
+                lines.append("hook(s): " + ", ".join(ev["hooks"]))
+            if ev.get("report"):
+                lines.append("")
+                lines.append(f"hook evidence: `{ev['report']}`")
+            lines.append("")
+        path = step_dir / PRE_CI_TREE_EVENTS_FILE
+        try:
+            path.write_text("\n".join(lines), encoding="utf-8")
+        except OSError as exc:
+            ts_print(f"[ai_analysis] WARNING could not write tree events: {exc}")
+            return None
+        return path
+
     def _capture_step_patch(self, ascend_path: str, step_dir: Path,
                             step_id: str) -> None:
         """Capture the working-tree diff as step_target.patch and set state.
@@ -2774,6 +2830,21 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # UT failure count per attempt — the exhaustion lesson's convergence
         # evidence (run 34078835752: 34→30→5 then revert).
         ut_failures_per_attempt: list[int] = []
+        # Tree-durability evidence across pre_ci attempts.  A `--fix` hook can
+        # rewrite the adapter's own hunks between the adapter's return and the
+        # statics that follow (run 46925603949: ruff B010 turned a
+        # setattr-based mypy workaround back into attribute assignment on every
+        # round, so mypy re-reported the same two [attr-defined] errors until
+        # the budget ran out).  ``pre_ci_seen_shas`` maps a diff sha to the
+        # attempt that produced it, ``pre_ci_tree_events`` collects the
+        # anomalies for tree-events.md, the exhaustion lesson and the summary.
+        pre_ci_seen_shas: dict[str, int] = {}
+        pre_ci_tree_events: list[dict] = []
+        # Attempt whose tree actually reached the checks.  A→B→A is only a real
+        # rollback when A was verified and B was too; an attempt that never ran
+        # the checks (rejected e2e-test edit) leaves this pointing at the last
+        # verified attempt, so re-deriving its tree is not flagged.
+        pre_ci_last_checked_attempt = 0
         # Maintainability (mainline-continuity) rework budget: QA's style
         # findings get exactly ONE rework round — a functionally correct
         # adaptation must not be blocked by shape, but the shape must not
@@ -2871,6 +2942,30 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 error_logs = [str(warn_path)]
                 continue
 
+            # Sha of the tree the adapter just produced — the baseline both the
+            # drift check below and the zero-progress guard compare against.
+            adapter_sha = self._working_tree_diff_sha(ascend_path)
+            earlier_attempt = (pre_ci_seen_shas.get(adapter_sha)
+                               if adapter_sha else None)
+            if (earlier_attempt is not None
+                    and earlier_attempt != pre_ci_last_checked_attempt):
+                # A→B→A: this attempt reproduced a tree an EARLIER round had
+                # already produced, so an intervening round's edits are gone.
+                # That is not "no progress" (the previous-tree guard cannot see
+                # it) — record it as a rollback and keep the adapter in the
+                # loop with the failing check list.
+                pre_ci_tree_events.append({
+                    "attempt": attempt,
+                    "kind": "tree-rollback",
+                    "detail": (f"the adapter's tree ({adapter_sha[:12]}) is "
+                               f"identical to attempt {earlier_attempt}'s — an "
+                               f"intervening round's edits were undone before "
+                               f"the adapter saw them"),
+                })
+                ts_print(f"[ai_analysis] {step_id}: TREE ROLLBACK — attempt "
+                         f"{attempt}'s diff equals attempt {earlier_attempt}'s "
+                         f"({adapter_sha[:12]}); an intervening edit was undone")
+
             # Zero-progress guard (mirror of the e2e guard in process_steps):
             # a retry that reproduces the exact tree the previous pre_ci
             # round already failed can only reproduce the same failure.
@@ -2880,7 +2975,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # trees is the step abandoned (run 46793333353 step-2: the 5th
             # retry reproduced the 4th tree exactly).
             if attempt > 1 and pre_ci_failed_sha:
-                tree_sha = self._working_tree_diff_sha(ascend_path)
+                tree_sha = adapter_sha
                 if tree_sha and tree_sha == pre_ci_failed_sha:
                     pre_ci_same_tree_rounds += 1
                     warn_path = step_dir / "zero-progress-pre-ci-warning.txt"
@@ -2934,8 +3029,50 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # the release tree + symbol-level import checks.
             check_result = run_check(
                 ascend_path, self.state.release_tag, vllm_path=vllm_path,
-                vllm_release_path=self._release_gate_path())
+                vllm_release_path=self._release_gate_path(),
+                artifact_dir=step_dir)
             pre_ci_passed = check_result["all_passed"]
+            # Durability check: every check is supposed to be read-only apart
+            # from format's --fix hooks.  When the tree they verified is not
+            # the tree the adapter produced, name the files the hooks rewrote
+            # and hand the evidence to the adapter — otherwise the next round
+            # re-emits a fix that is already gone (run 46925603949).
+            post_sha = self._working_tree_diff_sha(ascend_path)
+            fmt_check = next((c for c in check_result.get("checks", [])
+                              if c.get("name") == "format"), None) or {}
+            fmt_autofix = fmt_check.get("autofix") or {}
+            attempt_event = ""
+            if adapter_sha and post_sha and post_sha != adapter_sha:
+                rewritten = fmt_autofix.get("files") or []
+                hooks = fmt_autofix.get("hooks") or []
+                attempt_event = "check-rewrite"
+                detail = (
+                    f"a pre_ci check rewrote the tree "
+                    f"({adapter_sha[:12]} → {post_sha[:12]})"
+                    + (f" — format auto-fix hook(s) {', '.join(hooks)} rewrote "
+                       f"{', '.join(rewritten)}" if rewritten
+                       else " — format reported no rewrite, so a different "
+                            "check or an external process changed it"))
+                pre_ci_tree_events.append({
+                    "attempt": attempt,
+                    "kind": "check-rewrite",
+                    "detail": detail,
+                    "files": rewritten,
+                    "hooks": hooks,
+                    "report": fmt_autofix.get("report", ""),
+                })
+                ts_print(f"[ai_analysis] {step_id}: TREE DRIFT after pre_ci "
+                         f"attempt {attempt}: {detail}")
+                if fmt_autofix.get("report"):
+                    ts_print(f"[ai_analysis] {step_id}: auto-fix evidence → "
+                             f"{fmt_autofix['report']}")
+            if adapter_sha:
+                pre_ci_seen_shas.setdefault(adapter_sha, attempt)
+            if post_sha:
+                pre_ci_seen_shas.setdefault(post_sha, attempt)
+            pre_ci_last_checked_attempt = attempt
+            tree_events_path = self._write_pre_ci_tree_events(
+                step_dir, pre_ci_tree_events)
             # Durable per-attempt trace for the run summary.  Only FAILING
             # attempts leave a file otherwise (pre_ci_check.json, overwritten
             # each time), so a job page could say "the step passed" but never
@@ -2943,7 +3080,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # the e2e round this pre_ci precedes — the same number that names
             # tests/round-<n>-result.json.
             record_pre_ci_attempt(step_dir, step_id, self.state.retry_count,
-                                  check_result)
+                                  check_result, tree_sha=adapter_sha,
+                                  post_check_sha=post_sha,
+                                  tree_event=attempt_event)
             ut_check = next((c for c in check_result.get("checks", [])
                              if c.get("name") == "ut"), None)
             if ut_check and not ut_check.get("skipped", False):
@@ -2961,6 +3100,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                               "")
                 if ut_log and Path(ut_log).exists():
                     error_logs.append(ut_log)
+                # Tree-mutation evidence: name the hook that rewrote the
+                # adapter's hunks and show the before/after diff. Without it
+                # the adapter cannot tell "my fix was wrong" from "my fix was
+                # reverted by the formatter before mypy ever saw it".
+                if tree_events_path:
+                    error_logs.append(str(tree_events_path))
+                if fmt_autofix.get("report"):
+                    error_logs.append(fmt_autofix["report"])
                 last_failed_check = check_result
                 # Record the failing tree for the zero-progress guard; a new
                 # failing tree restarts the warn cycle.
@@ -3076,7 +3223,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # (runs died on the same family twice with no carry-over).
             submit_pre_ci_exhausted_lesson(
                 self.state.vllm_report_path, step_id, last_failed_check,
-                ut_failures_per_attempt, release_tag=self.state.release_tag)
+                ut_failures_per_attempt, release_tag=self.state.release_tag,
+                tree_events=pre_ci_tree_events)
             self.state.test_errors = error_logs if error_logs else []
             # Reset accidental vllm edits on this exit too — run() checks
             # out last_verified_commit next and a dirty vllm tree makes

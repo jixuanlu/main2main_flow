@@ -72,7 +72,7 @@ The diff is CUMULATIVE: it may contain code produced by an earlier run whose
 PR is still open. That code is in scope — a shape problem there blocks the
 same way as one this step introduced.
 
-Check these seven questions against the diff, in order. Any YES is a
+Check these eight questions against the diff, in order. Any YES is a
 `maintainability` issue (severity "high"), not a style note:
 
 1. Was ANY newly added callable — a method, function,
@@ -97,6 +97,15 @@ Check these seven questions against the diff, in order. Any YES is a
    check go green?
 7. Was a file added under `vllm_ascend/patch/**`, or a new registration
    entry for a patch module added?
+8. Is a check being silenced rather than satisfied — `setattr(obj, "CONST",
+   value)` / `delattr` on a constant name, `# type: ignore[attr-defined]` on
+   a fabricated attribute, or a `# noqa` on a lint code? `setattr` here is a
+   lint-evasion finding, not a style note: ruff `B010` (enabled by
+   `[tool.ruff.lint] select = ["B", ...]`) rewrites it back to attribute
+   assignment, so pre_ci's `format.sh` (which runs BEFORE mypy) undoes it
+   every round and the same mypy error loops until the budget is gone. The
+   accepted shape is `obj.__dict__["CONST"] = value`, a `ModuleType` filled
+   through `__dict__` assignment, or a `vllm_version_is` branch.
 
 Allowed shapes (never report these): a new defaulted parameter added to the
 signature; the two-`def` form under `vllm_version_is`; a base-class attribute

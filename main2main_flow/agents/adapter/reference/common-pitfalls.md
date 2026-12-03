@@ -9,31 +9,32 @@ Lines are relative to this file; read a section with `sed -n 'A,Bp' <this file>`
 
 | Section | Trigger — read when... | Lines |
 |---------|------------------------|-------|
-| Version guard direction is inverted | any `vllm_version_is` guard you write (self-check) | 38-66 |
-| Importing modules that don't exist | mypy `import-not-found` on guarded imports | 68-85 |
-| Indentation errors | inserting guard blocks into existing code | 87-91 |
-| Variable aliases as base classes | mypy `[valid-type]` / `[misc]` on `class X(_Base)` | 93-113 |
-| Missing attribute on subclass | `AttributeError: no attribute 'Y'` after upstream adds a field | 115-123 |
-| Return type mismatch across branches | release-only `AttributeError` on a return value, main passes | 125-144 |
-| Missing override in sibling class | `TypeError: missing required positional` on an unmodified class | 146-161 |
-| Positional argument order | upstream inserts a param between existing ones | 163-181 |
-| hit_length computation with wrong block_size | v0.25.1 MLA crash (segfault, no traceback) | 183-206 |
-| Processor patch blocked by early return | `Tokenizer is missing required attribute 'image_token'` | 208-227 |
-| Fix covers only ONE of multiple paths | the SAME e2e failure recurs after your fix (HunyuanVL) | 229-290 |
-| Patching symbols from deleted modules | a patch file references a deleted `vllm.X` | 292-300 |
-| `hasattr` / `try-except` instead of guard | code uses `hasattr` or `try: import` for version detection | 302-306 |
-| Output-buffer trap | upstream changes `output[:] = result` to `return result` | 308-312 |
-| Format violations (E501/F821/F841/F401) | pre_ci or gate flags a format code | 314-324 |
-| Common typos (codespell) | gate flags spelling | 326-332 |
-| Additional QA-level checks | proactive checklist before submitting (next(), super(), registries) | 334-359 |
-| Environment compatibility stubs | `ImportError` from a pinned dep (triton etc.) at import time | 361-404 |
-| triton-ascend kernel constraints | porting a Triton kernel; `CompilationError`/`KeyError` at launch | 406-454 |
-| `device_index` must be explicit | NPU device APIs in version-guarded branches | 456-476 |
-| Variable name shadowing | `AttributeError`/wrong-type errors at a call site | 478-500 |
-| mypy error codes (final gate) | final quality gate mypy failures, fix per `[code]` | 502-532 |
-| Dual-version dataclass fields | release-only `TypeError: __init__() missing N required positional argument(s)` or release mypy `[call-arg]`, main green | 534-581 |
-| Forwarding shim loses deleted override's contract | quality metric below golden (spec-decode acceptance), no crash, NO vllm_ascend frames in traceback | 583-623 |
-| Relocated or removed upstream module | mypy `import-not-found` for a `vllm.*` path/symbol gone from main, often in a file your diff never touched | 625-end |
+| Version guard direction is inverted | any `vllm_version_is` guard you write (self-check) | 39-68 |
+| Importing modules that don't exist | mypy `import-not-found` on guarded imports | 69-87 |
+| Indentation errors | inserting guard blocks into existing code | 88-93 |
+| Variable aliases as base classes | mypy `[valid-type]` / `[misc]` on `class X(_Base)` | 94-115 |
+| Missing attribute on subclass | `AttributeError: no attribute 'Y'` after upstream adds a field | 116-125 |
+| Return type mismatch across branches | release-only `AttributeError` on a return value, main passes | 126-146 |
+| Missing override in sibling class | `TypeError: missing required positional` on an unmodified class | 147-163 |
+| Positional argument order | upstream inserts a param between existing ones | 164-183 |
+| hit_length computation with wrong block_size | v0.25.1 MLA crash (segfault, no traceback) | 184-208 |
+| Processor patch blocked by early return | `Tokenizer is missing required attribute 'image_token'` | 209-229 |
+| Fix covers only ONE of multiple paths | the SAME e2e failure recurs after your fix (HunyuanVL) | 230-292 |
+| Patching symbols from deleted modules | a patch file references a deleted `vllm.X` | 293-302 |
+| `hasattr` / `try-except` instead of guard | code uses `hasattr` or `try: import` for version detection | 303-308 |
+| Output-buffer trap | upstream changes `output[:] = result` to `return result` | 309-314 |
+| Format violations (E501/F821/F841/F401) | pre_ci or gate flags a format code | 315-326 |
+| Common typos (codespell) | gate flags spelling | 327-334 |
+| Additional QA-level checks | proactive checklist before submitting (next(), super(), registries) | 335-361 |
+| Environment compatibility stubs | `ImportError` from a pinned dep (triton etc.) at import time | 362-408 |
+| triton-ascend kernel constraints | porting a Triton kernel; `CompilationError`/`KeyError` at launch | 409-458 |
+| `device_index` must be explicit | NPU device APIs in version-guarded branches | 459-480 |
+| Variable name shadowing | `AttributeError`/wrong-type errors at a call site | 481-504 |
+| mypy error codes (final gate) | final quality gate mypy failures, fix per `[code]` | 505-536 |
+| Dual-version dataclass fields | release-only `TypeError: __init__() missing N required positional argument(s)` or release mypy `[call-arg]`, main green | 537-585 |
+| Forwarding shim loses deleted override's contract | quality metric below golden (spec-decode acceptance), no crash, NO vllm_ascend frames in traceback | 586-627 |
+| Relocated or removed upstream module | mypy `import-not-found` for a `vllm.*` path/symbol gone from main, often in a file your diff never touched | 628-680 |
+| A fix must survive the repo's lint config | mypy re-reports the SAME errors every attempt while `format` is green and UT passes | 681-end |
 
 ## Version guard direction is inverted
 
@@ -401,7 +402,9 @@ from 'Y'` where Y is a third-party dep (triton, torch, etc.) and X is a
 symbol vllm main newly references, do NOT mark as no-op/env-flake. Add a
 compat stub in `vllm_ascend/__init__.py` (module-level, before vllm imports).
 Use `vllm_version_is()` guard if the stub should only apply to certain
-versions.
+versions. A stub a linter rewrites is not a stub — read "A fix must also
+survive the repo's own lint config (durable shapes)" at the end of this
+file before you reach for `setattr`/`# type: ignore` to silence mypy.
 
 ## triton-ascend kernel authoring constraints (NPU Triton kernels)
 
@@ -674,3 +677,79 @@ clean and locally green, and the surviving failure sits in a file the diff
 does not contain. The mypy error then reads like an environment problem and
 gets retried instead of fixed (PR #19103's watcher exhausted its reruns on
 it).
+
+## A fix must also survive the repo's own lint config (durable shapes)
+
+**Symptom**: mypy reports the run-identical errors on every pre_ci attempt
+while `format` stays green, UT is green, and the adapter swears it already
+changed those lines. Run 46925603949 step-1: `__init__.py:66` and
+`conftest.py:218` both
+`error: Module has no attribute "OpaqueBase"  [attr-defined]`, three
+attempts in a row, budget exhausted, 0 steps done, no PR.
+
+**Root cause**: mypy and `format.sh` disagree, and `format.sh` wins.
+`format.sh ci` runs `pre-commit run --all-files --hook-stage manual`, i.e.
+the `--fix` hooks, and vllm-ascend enables ruff `B010`
+(`[tool.ruff.lint] select = ["B", ...]`). B010's fix rewrites
+
+```python
+setattr(_opaque_base, "OpaqueBase", _OpaqueBase)   # mypy-invisible
+```
+
+back into
+
+```python
+_opaque_base.OpaqueBase = _OpaqueBase              # mypy [attr-defined]
+```
+
+So a `setattr(...)` written to silence mypy is undone by the very next
+`format` check; the statics then verify the rewritten tree, report the same
+errors, and the loop cannot converge. The tell in the log is
+`[pre_ci] format: OK (auto-fixed on first run)` plus a rewritten file —
+a green `format` does NOT mean the tree was unchanged.
+
+**Never do**:
+- `setattr(obj, "CONST", value)` / `delattr` on a constant name to dodge a
+  type error — B010 (and B009 for `getattr`) rewrites it back;
+- `# type: ignore[attr-defined]` on a fabricated module attribute — it hides
+  a real contract gap from every later round and is a review finding.
+
+**Durable shapes** (both mypy- and lint-clean):
+
+```python
+import importlib.util
+import sys
+import types
+
+_opaque_base = types.ModuleType("torch._opaque_base")
+_opaque_base.__dict__["__spec__"] = importlib.util.spec_from_loader(
+    "torch._opaque_base", loader=None)
+
+
+class _OpaqueBase:  # the shim class vllm main exports
+    ...
+
+
+# the two lines that kept being rewritten back, in their durable form
+_opaque_base.__dict__["OpaqueBase"] = _OpaqueBase
+torch._opaque_object.__dict__["register_opaque_type"] = (
+    _register_opaque_type_compat)
+
+sys.modules["torch._opaque_base"] = _opaque_base
+```
+
+`__dict__` assignment is typed (`dict[str, Any]`), so mypy is satisfied
+without an ignore, and there is no `setattr` for ruff to rewrite. A module
+created with `ModuleType` and populated through `__dict__` is the smallest
+form that satisfies both checks; install it in `sys.modules` BEFORE the
+`vllm` import that needs it runs.
+
+**When the stub is the wrong shape entirely**: if the difference is a
+contract between the two vllm trees, guard it with `vllm_version_is` at the
+call site instead of monkeypatching a dependency module for both lanes (see
+`adaptation-patterns.md` §0). The stub above is for the case where a PINNED
+dependency lacks a symbol vllm main imports unconditionally.
+
+**The justification marker does not apply**: `# main2main-justification:`
+exists for a new env var or a new patch module, never for lint evasion.
+

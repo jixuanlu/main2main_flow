@@ -65,7 +65,10 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 # ── writing ───────────────────────────────────────────────────────────────────
 
 def record_pre_ci_attempt(step_dir: Path, step_id: str, round_no: int,
-                          check_result: dict[str, Any]) -> None:
+                          check_result: dict[str, Any],
+                          tree_sha: str = "",
+                          post_check_sha: str = "",
+                          tree_event: str = "") -> None:
     """Append one pre_ci attempt to steps/<id>/pre_ci-round-<round>.json.
 
     run_check returns the whole check list, but only FAILING attempts used to
@@ -75,6 +78,12 @@ def record_pre_ci_attempt(step_dir: Path, step_id: str, round_no: int,
     retry_count when the zero-progress guard re-analyzes without burning an e2e
     round, and both passes belong to that round.  The recorded ``attempt`` is
     therefore the position within the round, not the loop counter.
+
+    ``tree_sha`` is the diff sha the adapter produced, ``post_check_sha`` the
+    sha after the checks ran (they differ when a format --fix hook rewrote the
+    tree), and ``tree_event`` names the anomaly this attempt hit
+    (``check-rewrite`` / ``tree-rollback``).  Together they make a rollback
+    visible in the artifact instead of only in the raw adapter log.
 
     Never raises — a summary must not be able to kill a run.
     """
@@ -95,6 +104,9 @@ def record_pre_ci_attempt(step_dir: Path, step_id: str, round_no: int,
         "attempt": len(attempts) + 1,
         "all_passed": bool(check_result.get("all_passed")),
         "checks": checks,
+        "tree_sha": (tree_sha or "")[:12],
+        "post_check_sha": (post_check_sha or "")[:12],
+        "tree_event": tree_event or "",
     })
     try:
         step_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +263,14 @@ def _pre_ci_cell(attempts: list[dict[str, Any]]) -> str:
     failed = [c.get("name", "?") for c in (last.get("checks") or [])
               if not c.get("passed") and not c.get("skipped")]
     suffix = f" ({', '.join(failed)})" if failed else ""
+    # A check that rewrote the tree invalidated the round: mypy/UT verified a
+    # tree the adapter never produced, so "same failure twice" is not adapter
+    # stubbornness (run 46925603949 burned 5 attempts this way).
+    events = [a.get("tree_event") for a in attempts if a.get("tree_event")]
+    if "check-rewrite" in events:
+        suffix += " · 🔁 a check rewrote the tree"
+    elif "tree-rollback" in events:
+        suffix += " · ⤺ tree rolled back"
     return f"❌ attempt {last.get('attempt')}{suffix}"
 
 
@@ -286,6 +306,11 @@ def _outcome(view: dict[str, Any], index: int, done: int) -> str:
     if len(view["rounds"]) >= 3:
         return f"e2e exhausted ({len(view['rounds'])} rounds)"
     if not view["rounds"]:
+        tree_events = [a.get("tree_event")
+                       for attempts in view["pre_ci"].values()
+                       for a in attempts if a.get("tree_event")]
+        if "check-rewrite" in tree_events:
+            return "pre_ci exhausted — a check rewrote the tree"
         return "pre_ci exhausted"
     return "e2e stopped (blocking set unchanged)"
 

@@ -553,6 +553,15 @@ stub in `vllm_ascend/__init__.py` (module-level, before vllm imports) — see
 If the stub imports a module without `py.typed` (e.g. triton), add
 `# type: ignore[import-untyped]` to the import.
 
+**A stub a linter rewrites is not a stub.** pre_ci runs `format.sh ci`
+(pre-commit `--fix` hooks, ruff `B010` among them) BEFORE mypy, so
+`setattr(mod, "CONST", value)` used to silence mypy is rewritten back to
+`mod.CONST = value` on every round and the same `[attr-defined]` error
+returns until the budget is gone (run 46925603949 shipped no PR this way).
+Use `mod.__dict__["CONST"] = value`, a `ModuleType` filled through `__dict__`,
+or a `vllm_version_is` guarded branch — see `reference/common-pitfalls.md`
+§"A fix must also survive the repo's own lint config".
+
 **Final quality gate failures (push-time format + mypy + tests imports +
 UT)**: after all steps the gate runs once on the cumulative diff.  If it
 fails, `error_logs` contains `quality_gate.json` (NOT `pre_ci_check.json`):

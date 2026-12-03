@@ -28,6 +28,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import (FORMAT_TIMEOUT_RC,
+                                                PRE_CI_FORMAT_AFTER_PATCH_FILE,
+                                                PRE_CI_FORMAT_AUTOFIX_FILE,
+                                                PRE_CI_FORMAT_BEFORE_PATCH_FILE,
                                                 run_format_sh, run_git,
                                                 pip_install_with_fallback,
                                                 ts_print, WORKSPACE_DIR)
@@ -178,7 +181,156 @@ def _check_temp_files(repo: Path) -> dict:
     return {"violations": violations}
 
 
-def _check_format(repo: Path) -> dict:
+def _tracked_diff(repo: Path) -> str:
+    """``git diff HEAD`` — the tracked working-tree changes (untracked excluded).
+
+    Untracked files are deliberately out of scope here: the question this feeds
+    is "did a hook rewrite a tracked file the adapter edited", and
+    ``git diff HEAD`` is the same basis the flow hashes (minus the untracked
+    halves, which no auto-fix hook touches).
+    """
+    r = subprocess.run(["git", "diff", "HEAD"], cwd=str(repo),
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def _split_diff_by_file(patch: str) -> dict[str, str]:
+    """Split a unified diff into ``{repo-relative path: per-file diff}``."""
+    files: dict[str, str] = {}
+    current: str | None = None
+    buf: list[str] = []
+    for line in patch.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if current is not None:
+                files[current] = "".join(buf)
+            current = None
+            head = line.split(" b/", 1)
+            if len(head) == 2:
+                current = head[1].strip()
+            buf = [line]
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        files[current] = "".join(buf)
+    return files
+
+
+def _hooks_that_modified_files(output: str) -> list[str]:
+    """Hook ids pre-commit reported as having modified files.
+
+    pre-commit prints ``- hook id: <id>`` followed by
+    ``- files were modified by this hook``; that pair is the only place the
+    culprit is named, and it is exactly what the adapter needs to know (a
+    ``--fix`` hook, not a residual lint error).
+    """
+    hooks: list[str] = []
+    last_hook = ""
+    for line in output.splitlines():
+        m = re.search(r"^-\s*hook id:\s*(\S+)", line.strip())
+        if m:
+            last_hook = m.group(1)
+        elif "files were modified by this hook" in line and last_hook:
+            if last_hook not in hooks:
+                hooks.append(last_hook)
+    return hooks
+
+
+def _format_autofix_report(before: str, after: str, output: str,
+                           artifact_dir: Path | None) -> dict:
+    """Describe the tracked-file delta the format auto-fix hooks produced.
+
+    Returns ``{"changed", "files", "hooks", "report", "before_patch",
+    "after_patch"}``.  ``report``/``*_patch`` are paths inside
+    *artifact_dir* and empty when nothing was written (no artifact dir, or a
+    clean run).
+
+    This exists because "format: OK (auto-fixed on first run)" is a PASS even
+    though the tree was rewritten: mypy and UT then verify a tree the adapter
+    never saw.  When the rewrite lands on the adapter's own hunks the fix is
+    silently gone, and without this evidence the loop looks like the adapter
+    failing to converge (which is how run 46925603949 wasted all 5 attempts on
+    two identical mypy errors).
+    """
+    result: dict = {"changed": False, "files": [], "hooks": [],
+                    "report": "", "before_patch": "", "after_patch": ""}
+    before_files = _split_diff_by_file(before)
+    after_files = _split_diff_by_file(after)
+    changed = sorted(p for p in set(before_files) | set(after_files)
+                     if before_files.get(p) != after_files.get(p))
+    if not changed:
+        return result
+    result["changed"] = True
+    result["files"] = changed
+    result["hooks"] = _hooks_that_modified_files(output)
+    if artifact_dir is None:
+        return result
+
+    try:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / PRE_CI_FORMAT_BEFORE_PATCH_FILE).write_text(
+            before or "# (no tracked changes before format.sh)\n",
+            encoding="utf-8")
+        (artifact_dir / PRE_CI_FORMAT_AFTER_PATCH_FILE).write_text(
+            after or "# (no tracked changes after format.sh)\n",
+            encoding="utf-8")
+        hooks = ", ".join(result["hooks"]) or "(hook id not reported)"
+        lines = [
+            "# format.sh REWROTE the working tree during pre_ci",
+            "",
+            "`format.sh ci` runs pre-commit with `--fix` hooks, so a green",
+            "`format` check can still have CHANGED the tree the adapter",
+            "produced. mypy and UT below verify the rewritten tree, not the",
+            "adapter's tree — if a rewrite lands on the adapter's own hunks,",
+            "the fix is silently gone and the next round looks like a",
+            "no-progress retry.",
+            "",
+            f"Hooks that modified files: {hooks}",
+            "",
+            f"Files rewritten ({len(changed)}): "
+            + ", ".join(f"`{p}`" for p in changed),
+            "",
+            "Full tree diff before/after: `"
+            + PRE_CI_FORMAT_BEFORE_PATCH_FILE + "` / `"
+            + PRE_CI_FORMAT_AFTER_PATCH_FILE + "`.",
+            "",
+            "Durable-fix rule: choose the shape BOTH checks accept. A",
+            "`setattr(obj, \"CONST\", value)` used to dodge mypy is rewritten",
+            "back to `obj.CONST = value` by ruff `B010` on every round — use",
+            "`obj.__dict__[\"CONST\"] = value`, `ModuleType.__dict__.update(",
+            "{\"CONST\": value})`, or a version-guarded branch instead.",
+            "",
+        ]
+        for path in changed:
+            lines.append(f"## {path} — as the adapter wrote it")
+            lines.append("")
+            lines.append("```diff")
+            lines.extend((before_files.get(path) or
+                          "# (file was not changed before format.sh)").splitlines()[:120])
+            lines.append("```")
+            lines.append("")
+            lines.append(f"## {path} — after the fix hooks")
+            lines.append("")
+            lines.append("```diff")
+            lines.extend((after_files.get(path) or
+                          "# (file is back to HEAD after format.sh)").splitlines()[:120])
+            lines.append("```")
+            lines.append("")
+        report = artifact_dir / PRE_CI_FORMAT_AUTOFIX_FILE
+        report.write_text("\n".join(lines), encoding="utf-8")
+    except OSError as exc:  # a summary must never kill the run
+        ts_print(f"[pre_ci] format: WARNING could not write autofix "
+                 f"evidence: {exc}")
+        return result
+
+    result["report"] = str(report)
+    result["before_patch"] = str(
+        artifact_dir / PRE_CI_FORMAT_BEFORE_PATCH_FILE)
+    result["after_patch"] = str(
+        artifact_dir / PRE_CI_FORMAT_AFTER_PATCH_FILE)
+    return result
+
+
+def _check_format(repo: Path, artifact_dir: Path | None = None) -> dict:
     """Run ``bash format.sh`` and detect real (non-auto-fixable) errors.
 
     Auto-fix hooks (ruff-format, ruff-check --fix) report "Failed" when they
@@ -194,14 +346,24 @@ def _check_format(repo: Path) -> dict:
     -> auto-fix-only, pass.  Second run still failing -> real residual
     errors; the FULL cleaned output is handed over (the output is only
     tens of lines — excerpting it lost the violation, run 33784514899).
+
+    A pass is NOT "the tree is unchanged": the auto-fix hooks may have
+    rewritten the adapter's own hunks (that is how ruff B010 undoes a
+    `setattr`-based mypy workaround every round).  ``artifact_dir`` makes that
+    delta auditable — see :func:`_format_autofix_report`.
     """
     fmt_script = repo / "format.sh"
     if not fmt_script.exists():
         ts_print("\n[pre_ci] format: SKIPPED — format.sh not found")
-        return {"violations": [], "detail": "format.sh not found", "skipped": True}
+        return {"violations": [], "detail": "format.sh not found",
+                "skipped": True}
     if not shutil.which("pre-commit"):
         ts_print("\n[pre_ci] format: SKIPPED — pre-commit not installed, all lint checks bypassed!")
-        return {"violations": [], "detail": "pre-commit not installed", "skipped": True}
+        return {"violations": [], "detail": "pre-commit not installed",
+                "skipped": True}
+
+    before = _tracked_diff(repo)
+    outputs: list[str] = []
 
     def _run_once(tag: str) -> tuple[int, str, str]:
         ts_print(f"\n[pre_ci] === format.sh output begin ({tag}) ===")
@@ -209,6 +371,7 @@ def _check_format(repo: Path) -> dict:
         # violation extraction and for the final completed-process record.
         rr = run_format_sh(repo)
         out = _ANSI_RE.sub("", (rr.stdout + "\n" + rr.stderr))
+        outputs.append(out)
         if not out.strip():
             ts_print("(no output)")
         ts_print(f"[pre_ci] === format.sh output end (exit={rr.returncode}) ===")
@@ -220,10 +383,25 @@ def _check_format(repo: Path) -> dict:
             ts_print(f"[pre_ci] format.sh modified files in working tree:\n{diff_after}")
         return rr.returncode, out, diff_after
 
+    def _finish(result: dict) -> dict:
+        autofix = _format_autofix_report(before, _tracked_diff(repo),
+                                         "\n".join(outputs), artifact_dir)
+        result["autofix"] = autofix
+        if autofix["changed"]:
+            hooks = (f" (fix hooks: {', '.join(autofix['hooks'])})"
+                     if autofix["hooks"] else "")
+            ts_print("\n[pre_ci] format: auto-fix REWROTE "
+                     f"{len(autofix['files'])} tracked file(s) in the working "
+                     f"tree{hooks}: {', '.join(autofix['files'][:6])}")
+            ts_print("[pre_ci] format: mypy/UT below verify the REWRITTEN "
+                     "tree — evidence: " + (
+                         autofix["report"] or PRE_CI_FORMAT_AUTOFIX_FILE))
+        return result
+
     rc, output, diff_after = _run_once("run 1")
     if rc == 0:
         ts_print("\n[pre_ci] format: OK")
-        return {"violations": [], "detail": "format.sh OK"}
+        return _finish({"violations": [], "detail": "format.sh OK"})
     if rc == FORMAT_TIMEOUT_RC:
         # The hook cache / store lock is wedged, not the adapter's code.
         # A second run would hang for the same timeout again, so stop here
@@ -231,16 +409,16 @@ def _check_format(repo: Path) -> dict:
         ts_print("\n[pre_ci] format: TIMED OUT — not retrying")
         violations = [ln for ln in output.splitlines() if ln.strip()]
         violations.append("format.sh timed out; see the last hook in the log")
-        return {"violations": violations,
-                "detail": "format.sh TIMED OUT (exit=124) — not retried"}
+        return _finish({"violations": violations,
+                        "detail": "format.sh TIMED OUT (exit=124) — not retried"})
     # exit != 0: auto-fix hooks may have fixed files (they exit 1 to ask
     # for a re-run).  Re-run to separate "fixed, clean now" from "real
     # residual errors".
     rc2, output2, diff_after2 = _run_once("run 2 (post auto-fix confirm)")
     if rc2 == 0:
         ts_print("\n[pre_ci] format: OK (auto-fixed on the first run)")
-        return {"violations": [],
-                "detail": "format.sh OK (auto-fixed on first run)"}
+        return _finish({"violations": [],
+                        "detail": "format.sh OK (auto-fixed on first run)"})
     # Still failing after the auto-fix pass — real residual lint errors.
     # Hand over the FULL cleaned output: excerpting it is how an E402 was
     # lost (run 33784514899).  Prefix-normalized lines (::error::,
@@ -250,9 +428,10 @@ def _check_format(repo: Path) -> dict:
                   for ln in full.splitlines() if ln.strip()]
     ts_print(f"\n[pre_ci] format: FAILED — {len(violations)} line(s) from "
              f"format.sh output (exit={rc2})")
-    return {"violations": violations,
-            "detail": f"format.sh FAILED (exit={rc2}) — residual lint errors "
-                      f"after auto-fix pass; full output in violations"}
+    return _finish({"violations": violations,
+                    "detail": f"format.sh FAILED (exit={rc2}) — residual lint errors "
+                              f"after auto-fix pass; full output in violations"})
+
 
 
 def _changed_test_py_files(repo: Path) -> list[str]:
@@ -1403,7 +1582,8 @@ def _check_maintainability(added_lines: list[dict[str, str]]) -> dict:
 
 def run_check(ascend_path: str | Path, release_tag: str,
               vllm_path: str | Path | None = None,
-              vllm_release_path: str | Path | None = None) -> dict:
+              vllm_release_path: str | Path | None = None,
+              artifact_dir: str | Path | None = None) -> dict:
     """Run pre-CI checks on the vllm-ascend working tree.
 
     Returns a dict with 'all_passed' (bool) and 'checks' (list of check results).
@@ -1414,6 +1594,10 @@ def run_check(ascend_path: str | Path, release_tag: str,
     final quality gate.  If `vllm_release_path` is also provided, mypy runs
     a second pass against the release tree and imported SYMBOLS must exist
     there too (unguarded main-only imports crash the release lane).
+
+    `artifact_dir` (the step directory) is where the format check writes its
+    before/after tree patches when an auto-fix hook rewrote the working tree;
+    pass it whenever the caller can persist evidence (the flow always can).
     """
     repo = Path(ascend_path)
 
@@ -1484,7 +1668,8 @@ def run_check(ascend_path: str | Path, release_tag: str,
         if not import_ok:
             all_passed = False
 
-    fmt = _check_format(repo)
+    fmt = _check_format(repo, artifact_dir=Path(artifact_dir)
+                        if artifact_dir else None)
     fmt_ok = len(fmt["violations"]) == 0 or fmt.get("skipped", False)
     checks.append({
         "name": "format",
@@ -1492,6 +1677,10 @@ def run_check(ascend_path: str | Path, release_tag: str,
         "detail": fmt["detail"],
         "violations": fmt["violations"],
         "skipped": fmt.get("skipped", False),
+        # Present whenever a --fix hook rewrote tracked files: the checks
+        # below verify the REWRITTEN tree, so the caller must be able to tell
+        # the adapter what the hooks changed (see flow._ai_analysis).
+        "autofix": fmt.get("autofix") or {},
     })
     if not fmt_ok:
         all_passed = False

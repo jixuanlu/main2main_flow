@@ -11,25 +11,25 @@ Lines are relative to this file; read a section with `sed -n 'A,Bp' <this file>`
 
 | Section | Trigger — read when... | Lines |
 |---------|------------------------|-------|
-| §0 Decision order: guard first | ANY compatibility change — read this before choosing a shape | 34-62 |
-| §1 Upstream adds a parameter | a new param appears in an upstream signature | 64-74 |
-| §1b Removes a parameter + return change | a param is removed AND return semantics change | 76-91 |
-| §2 Constructor/factory signature change | a constructor or factory changes signature | 93-103 |
-| §3 Class moved to another module | a class moves modules upstream | 105-120 |
-| §4 Upstream deletes a patched module | vllm-ascend patches a module upstream deleted | 122-124 |
-| §5 Upstream fixes a bug with a workaround | upstream bugfix supersedes an ascend workaround | 126-134 |
-| §6 Refactoring too large for guards | >50 lines of guarded code | 136-145 |
-| §7 Runtime check Ascend can't satisfy | upstream adds an NPU-unsatisfiable check | 147-153 |
-| §8 PyTorch API not on NPU | upstream uses a torch API missing on NPU | 155-161 |
-| §9 Base class adds attr/method | base class gains fields/methods (incl. NVIDIA-only trap) | 163-202 |
-| §10 Method signature change — ALL overrides | a method signature changes; grep every override | 204-213 |
-| §11 Processor registrations removed | upstream unregisters processors | 215-222 |
-| §12 `next()` calls | changed code contains bare `next(...)` | 224-234 |
-| §13 Params added to an overridden method | overridden method gains params (two-version def) | 236-272 |
-| §14 Triton kernel signature change | a patched Triton kernel changes signature | 274-303 |
-| §15 Rejected shapes (PR #20156, #20223) | about to add a helper/probe/state/slice, an env var, or a patch module | 305-424 |
-| §16 Positive reference (PR #16527) | calibrating what a maintainer accepts | 426-443 |
-| Mypy prevention | final mypy errors on guards/imports/overrides | 445-451 |
+| §0 Decision order: guard first | ANY compatibility change — read this before choosing a shape | 34-72 |
+| §1 Upstream adds a parameter | a new param appears in an upstream signature | 73-83 |
+| §1b Removes a parameter + return change | a param is removed AND return semantics change | 85-101 |
+| §2 Constructor/factory signature change | a constructor or factory changes signature | 102-113 |
+| §3 Class moved to another module | a class moves modules upstream | 114-130 |
+| §4 Upstream deletes a patched module | vllm-ascend patches a module upstream deleted | 131-134 |
+| §5 Upstream fixes a bug with a workaround | upstream bugfix supersedes an ascend workaround | 135-144 |
+| §6 Refactoring too large for guards | >50 lines of guarded code | 145-155 |
+| §7 Runtime check Ascend can't satisfy | upstream adds an NPU-unsatisfiable check | 156-163 |
+| §8 PyTorch API not on NPU | upstream uses a torch API missing on NPU | 164-171 |
+| §9 Base class adds attr/method | base class gains fields/methods (incl. NVIDIA-only trap) | 172-212 |
+| §10 Method signature change — ALL overrides | a method signature changes; grep every override | 213-223 |
+| §11 Processor registrations removed | upstream unregisters processors | 224-232 |
+| §12 `next()` calls | changed code contains bare `next(...)` | 233-244 |
+| §13 Params added to an overridden method | overridden method gains params (two-version def) | 245-282 |
+| §14 Triton kernel signature change | a patched Triton kernel changes signature | 283-313 |
+| §15 Rejected shapes (PR #20156, #20223) | about to add a helper/probe/state/slice, an env var, or a patch module | 314-434 |
+| §16 Positive reference (PR #16527) | calibrating what a maintainer accepts | 435-453 |
+| Mypy prevention | final mypy errors on guards/imports/overrides | 454-end |
 
 ## 0. Decision order: guard first
 
@@ -41,6 +41,15 @@ before writing code — in this order:
    environment (upgrade the dependency) or report it. Do NOT add a
    `VLLM_ASCEND_*` environment variable (§15.6) and do NOT add a new
    module under `vllm_ascend/patch/**` (§15.7).
+0b. **Will the shape survive `format.sh`?** Whatever silences mypy must
+   also be a shape the repo's own lint config accepts, because pre_ci runs
+   `format.sh ci` (pre-commit `--fix` hooks) BEFORE mypy. `setattr(obj,
+   "CONST", value)` to dodge a type error is rewritten back to
+   `obj.CONST = value` by ruff `B010`, so the mypy error returns every
+   round while `format` reports green. Use `obj.__dict__["CONST"] = value`,
+   `ModuleType` + `__dict__.update({...})`, or a `vllm_version_is` guarded
+   branch — see `common-pitfalls.md` "A fix must also survive the repo's
+   own lint config (durable shapes)".
 1. Is the difference a **contract** (signature, arity, behavior, module
    path)? → **version-guard it at the narrowest site**:
    release behavior in the `if vllm_version_is("<tag>")` branch (copied

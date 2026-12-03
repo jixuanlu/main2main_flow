@@ -78,6 +78,20 @@ RUN_RESULT_FILE = "run_result.md"
 # Per-round pre_ci trace (run_summary.record_pre_ci_attempt), one file per
 # step e2e round, holding every adapter attempt that ran under that round.
 PRE_CI_ROUND_FILE_FMT = "pre_ci-round-{round}.json"
+# pre_ci tree-mutation evidence.  format.sh's `--fix` hooks legitimately rewrite
+# the working tree, so the tree the adapter returned is NOT the tree mypy/UT
+# then verify.  Usually harmless; when the rewrite touches the adapter's own
+# hunks it silently undoes the fix (run 46925603949: ruff B010 turned
+# `setattr(mod, "OpaqueBase", X)` back into `mod.OpaqueBase = X` on every
+# round, so mypy reported the same two `[attr-defined]` errors 3x, the step
+# exhausted its budget and the run shipped no PR).  The before/after patch
+# pair plus format-autofix.md make that delta auditable, and tree-events.md
+# accumulates the rounds where a check rewrote the tree or the adapter's diff
+# regressed to an earlier round's sha.
+PRE_CI_FORMAT_BEFORE_PATCH_FILE = "format-before.patch"
+PRE_CI_FORMAT_AFTER_PATCH_FILE = "format-after.patch"
+PRE_CI_FORMAT_AUTOFIX_FILE = "format-autofix.md"
+PRE_CI_TREE_EVENTS_FILE = "tree-events.md"
 
 def run_git(repo: Path | str, *args: str) -> str:
     result = subprocess.run(
