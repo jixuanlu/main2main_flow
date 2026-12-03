@@ -728,3 +728,90 @@ def test_run_check_statics_deferred_records_skipped(monkeypatch,
     for name in ("version_strings", "temp_files", "format", "maintainability"):
         assert name in by_name
 
+
+def test_gate_reduced_scope_reruns_only_failed_ut_nodes(monkeypatch,
+                                                        tmp_path: Path) -> None:
+    """A failed gate round narrows the next one to the failed UT nodes."""
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    counts = {"mypy": 0, "ut": 0}
+    ut_calls: list[dict] = []
+
+    def fake_mypy(repo_arg, vllm_arg, release_arg=None, **kw):
+        counts["mypy"] += 1
+        return {"violations": [], "detail": "mypy clean"}
+
+    def fake_ut(repo_arg, vllm_arg, vllm_release_path=None, release_tag="",
+                node_ids=None, log_path=None):
+        counts["ut"] += 1
+        ut_calls.append({"node_ids": node_ids,
+                         "log_path": str(log_path),
+                         "release": vllm_release_path})
+        Path(log_path).write_text("boom\n", encoding="utf-8")
+        if counts["ut"] == 1:
+            return {"violations": ["[main] FAILED tests/ut/x.py::t1 - boom"],
+                    "detail": "1 new UT failure",
+                    "failed_nodes": ["tests/ut/x.py::t1"],
+                    "log_path": str(log_path), "venv_python": ""}
+        return {"violations": [], "detail": "UT clean", "failed_nodes": [],
+                "log_path": str(log_path), "venv_python": ""}
+
+    monkeypatch.setattr(
+        fqg, "_check_format",
+        lambda r, **kw: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_mypy", fake_mypy)
+    monkeypatch.setattr(fqg, "_check_ut", fake_ut)
+
+    gate = tmp_path / "gate"
+    passed, errs = run_final_quality_gate(repo, tmp_path / "vllm", gate)
+    assert not passed
+    # error_logs carries the UT transcript, not only the JSON report.
+    assert str(gate / "quality_gate.json") in errs
+    assert any(p.endswith("ut_gate.log") for p in errs)
+    assert counts == {"mypy": 2, "ut": 1}  # mypy + tests-imports pass
+
+    scope = fqg.failed_scope_from(gate / "quality_gate.json")
+    assert scope["checks"] == ["ut"]
+    assert scope["ut_nodes"] == ["tests/ut/x.py::t1"]
+    # The failure was main-lane only: no release batch, no mypy re-run.
+    assert scope["ut_release"] is False
+
+    passed, errs = run_final_quality_gate(repo, tmp_path / "vllm", gate,
+                                          scope=scope)
+    assert passed and errs == []
+    assert counts["mypy"] == 2          # reduced round skipped mypy entirely
+    assert ut_calls[1]["node_ids"] == ["tests/ut/x.py::t1"]
+    assert ut_calls[1]["release"] is None
+    assert ut_calls[1]["log_path"].endswith("ut_gate_reduced.log")
+
+    result = json.loads((gate / "quality_gate.json").read_text(
+        encoding="utf-8"))
+    assert result["reduced"] is True
+    assert result["scope"]["ut_nodes"] == ["tests/ut/x.py::t1"]
+    skipped = [c["name"] for c in result["checks"] if c.get("scope_skipped")]
+    assert skipped == ["mypy", "mypy-tests-imports"]
+
+
+def test_gate_harness_only_failure_yields_no_fix_scope(monkeypatch,
+                                                       tmp_path: Path) -> None:
+    """An environment-only failure must not buy 5 adapter-fix rounds."""
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    monkeypatch.setattr(
+        fqg, "_check_format",
+        lambda r, **kw: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_mypy",
+                        lambda *a, **k: {"violations": ["can't read file"],
+                                         "detail": "unrecoverable mypy fatal",
+                                         "harness_error": True})
+    monkeypatch.setattr(fqg, "_check_ut",
+                        lambda *a, **k: {"violations": [], "detail": "clean"})
+
+    passed, _errs = run_final_quality_gate(repo, tmp_path / "vllm",
+                                           tmp_path / "gate")
+    assert not passed
+    result = json.loads((tmp_path / "gate" / "quality_gate.json").read_text(
+        encoding="utf-8"))
+    assert result["harness_only"] is True
+    assert fqg.failed_scope_from(tmp_path / "gate" / "quality_gate.json") == {}
+

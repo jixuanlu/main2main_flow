@@ -48,7 +48,8 @@ from main2main_flow.scripts.utils.extended_e2e import (
     resolve_extended_cases,
 )
 from main2main_flow.scripts.utils.commit_ref import run_update
-from main2main_flow.scripts.utils.final_quality_gate import run_final_quality_gate
+from main2main_flow.scripts.utils.final_quality_gate import (
+    failed_scope_from, run_final_quality_gate)
 from main2main_flow.scripts.utils.ut_check import compute_base_ut_baseline
 from main2main_flow.scripts.utils.utils import (
     UpgradeCompleted, UpgradeFailed, UpgradePartial,
@@ -130,6 +131,21 @@ def _filter_upstream_links(links: list[str], chunk_shas: set[str]) -> list[str]:
             continue
         kept.append(ln)
     return kept
+
+
+def _pre_ci_statics_enabled() -> bool:
+    """Whether per-step pre_ci runs mypy + CPU-UT.
+
+    Default is OFF (2026-12-03): statics move to the final quality gate,
+    which runs them ONCE on the cumulative diff and fixes them with
+    reduced re-runs.  Every attempt used to pay a full 27k-test CPU batch
+    plus three mypy versions (~10-12 min); run 47029546736 spent ~3.5 h
+    of CPU time across 19 attempts that proved nothing the gate would not
+    have proven once.  MAIN2MAIN_PRE_CI_STATICS=1 restores the per-step
+    behaviour (useful when bisecting which step broke a type contract).
+    """
+    return os.getenv("MAIN2MAIN_PRE_CI_STATICS", "0").lower() not in (
+        "0", "false", "no", "off")
 
 
 def _resolve_test_cases() -> list[str] | None:
@@ -1736,10 +1752,28 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         gate_dir = WORKSPACE_DIR / "quality_gate"
         gate_dir.mkdir(parents=True, exist_ok=True)
 
+        # Since the per-step statics were deferred (default), this gate is
+        # the only mypy/CPU-UT executor in the run.  Both switches off means
+        # neither ever runs — say so, loudly, instead of shipping a PR whose
+        # only static evidence is a format pass.
+        if (not _pre_ci_statics_enabled()
+                and os.getenv("MAIN2MAIN_UT_GATE", "1").lower() in (
+                    "0", "false", "no", "off")):
+            ts_print("[final_quality_gate] WARNING: MAIN2MAIN_PRE_CI_STATICS=0 "
+                     "and MAIN2MAIN_UT_GATE=0 — CPU-UT does not run anywhere "
+                     "in this run")
+
         error_logs: list[str] = []
         static_passed_sha: str | None = None
         fixes_applied = False
         fix_rounds_left = 5
+        # Reduced static re-runs: after a failed gate round, the next round
+        # only re-runs the checks that failed (and, for UT, only the failed
+        # node IDs).  A green reduced round is NOT certification — it is
+        # confirmed with one full pass on the same tree (cost: 1 reduced +
+        # 1 full, instead of 5 full rounds).  MAIN2MAIN_GATE_CONFIRM_FULL=0
+        # skips the confirmation and accepts the blind spot.
+        gate_scope: dict | None = None
         # The regression e2e is the last guarantee before push when the
         # cumulative state is unvalidated: the LAST step skipped its
         # per-step e2e (no-op judgment may be wrong) or failed.
@@ -1782,6 +1816,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     self._gate_adapter_fix("adapter-fix", [shape_report],
                                            gate_dir)
                     fixes_applied = True
+                    # The shape fix edited an unrelated slice of the tree;
+                    # a reduced static scope derived from the previous
+                    # failure set no longer describes what needs re-checking.
+                    gate_scope = None
                     continue
                 if shape_issues:
                     self.state.style_risks.extend(
@@ -1796,6 +1834,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     log_dir=gate_dir,
                     release_tag=self.state.release_tag,
                     vllm_release_path=self._release_gate_path(),
+                    scope=gate_scope,
                 )
                 if not passed:
                     error_logs = new_error_logs
@@ -1803,15 +1842,48 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         # Verification run for the last fix — no further
                         # fix round.
                         break
+                    next_scope = failed_scope_from(
+                        gate_dir / "quality_gate.json")
+                    if not next_scope:
+                        # Nothing an adapter can act on: either every failed
+                        # check reported a harness/environment error, or the
+                        # JSON could not be read.  Burning 5 fix rounds on
+                        # the environment is exactly run 47029546736's 18
+                        # rounds of sitecustomize shims.
+                        ts_print("[final_quality_gate] no actionable failure "
+                                 "scope (harness/environment error or "
+                                 "unreadable gate report) — not entering "
+                                 "adapter-fix rounds")
+                        break
                     fix_rounds_left -= 1
+                    gate_scope = next_scope
                     ts_print(f"\n[final_quality_gate] fix attempt "
-                             f"{5 - fix_rounds_left}/5: FAILED -> adapter-fix")
+                             f"{5 - fix_rounds_left}/5: FAILED -> adapter-fix "
+                             f"(next round re-runs: "
+                             f"{', '.join(next_scope.get('checks', []))}"
+                             + (f", {len(next_scope.get('ut_nodes') or [])} "
+                                f"UT node(s)" if next_scope.get("ut_nodes")
+                                else "") + ")")
                     role = "adapter-fix"
                     ts_print(f"[final_quality_gate] opencode attempt "
                              f"{5 - fix_rounds_left}, role={role}")
                     self._gate_adapter_fix(role, error_logs, gate_dir)
                     fixes_applied = True
                     continue
+                if gate_scope is not None:
+                    # Reduced round went green: the checks it skipped (and
+                    # the UT cases it did not re-run) are unproven on this
+                    # tree, so certify with a full pass before trusting it.
+                    if os.getenv("MAIN2MAIN_GATE_CONFIRM_FULL", "1") != "0":
+                        ts_print("[final_quality_gate] reduced round passed — "
+                                 "confirming with a full certification pass on "
+                                 "the same tree")
+                        gate_scope = None
+                        continue
+                    ts_print("[final_quality_gate] WARNING reduced round "
+                             "passed and MAIN2MAIN_GATE_CONFIRM_FULL=0: the "
+                             "skipped checks are NOT verified")
+                    gate_scope = None
             # Re-sha after the run: format.sh auto-fix may have edited
             # files during the check.  (On a memo hit the recompute is a
             # no-op — the tree is unchanged by definition.)
@@ -3026,11 +3098,15 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
             # pre_ci: mechanical checks (version, format, imports, temp files)
             # vllm_release_path adds the release-lane passes: mypy against
-            # the release tree + symbol-level import checks.
+            # the release tree + symbol-level import checks.  mypy/CPU-UT are
+            # deferred to the final quality gate by default
+            # (MAIN2MAIN_PRE_CI_STATICS=0) — they are the only checks that
+            # take ~10 min each, and every attempt paid them again.
             check_result = run_check(
                 ascend_path, self.state.release_tag, vllm_path=vllm_path,
                 vllm_release_path=self._release_gate_path(),
-                artifact_dir=step_dir)
+                artifact_dir=step_dir,
+                statics=_pre_ci_statics_enabled())
             pre_ci_passed = check_result["all_passed"]
             # Durability check: every check is supposed to be read-only apart
             # from format's --fix hooks.  When the tree they verified is not

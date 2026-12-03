@@ -660,6 +660,91 @@ def test_gate_loop_memoizes_passed_tree(monkeypatch, tmp_path):
     assert len(payloads) == 1
 
 
+def _gate_scope_rig(monkeypatch, tmp_path, rounds: list[dict]):
+    """Drive the static gate loop with scripted quality-gate results.
+
+    Each scripted round writes the ``quality_gate.json`` the real gate
+    would have produced, so ``failed_scope_from`` derives a real scope.
+    """
+    f, smoke_calls = _loop_flow(monkeypatch, tmp_path)
+    gate_dir = tmp_path / "quality_gate"
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    calls: list[dict | None] = []
+
+    def fake_gate(**kw):
+        calls.append(kw.get("scope"))
+        idx = min(len(calls), len(rounds)) - 1
+        spec = rounds[idx]
+        if not spec["passed"]:
+            (gate_dir / "quality_gate.json").write_text(json.dumps({
+                "all_passed": False,
+                "reduced": kw.get("scope") is not None,
+                "harness_only": spec.get("harness_only", False),
+                "failed_checks": [c["name"] for c in spec.get("checks", [])],
+                "failed_ut_nodes": spec.get("nodes", []),
+                "checks": spec.get("checks", []),
+            }), encoding="utf-8")
+        return spec["passed"], ([] if spec["passed"]
+                                else [str(gate_dir / "quality_gate.json")])
+
+    monkeypatch.setattr(flow_mod, "run_final_quality_gate", fake_gate)
+    monkeypatch.setattr(f, "_run_gate_e2e", lambda gate_dir: {"status": "passed"})
+    fixes: list = []
+    monkeypatch.setattr(f, "_gate_adapter_fix",
+                        lambda role, logs, gd: fixes.append(role) or
+                        SimpleNamespace(session_id=None))
+    return f, calls, fixes
+
+
+_UT_FAIL = [{"name": "ut", "passed": False, "detail": "1 new UT failure",
+             "violations": ["[main] FAILED tests/ut/x.py::t1 - boom"]}]
+
+
+def test_gate_loop_reduced_round_then_full_confirmation(monkeypatch, tmp_path):
+    # A failed round narrows the next one to the failed checks/nodes, and a
+    # GREEN reduced round is never the final word: it forces one full pass.
+    f, calls, fixes = _gate_scope_rig(monkeypatch, tmp_path, [
+        {"passed": False, "checks": _UT_FAIL, "nodes": ["tests/ut/x.py::t1"]},
+        {"passed": True},
+        {"passed": True},
+    ])
+    assert f._final_quality_gate() is True
+    assert calls[0] is None                    # first round: full gate
+    assert calls[1]["checks"] == ["ut"]
+    assert calls[1]["ut_nodes"] == ["tests/ut/x.py::t1"]
+    assert calls[1]["ut_release"] is False     # main-lane failure only
+    assert calls[2] is None                    # confirmation: full gate
+    assert len(fixes) == 1
+
+
+def test_gate_loop_confirm_full_can_be_disabled(monkeypatch, tmp_path):
+    # MAIN2MAIN_GATE_CONFIRM_FULL=0 accepts the green reduced round: cheaper,
+    # but the skipped checks stay unverified (explicit opt-in).
+    monkeypatch.setenv("MAIN2MAIN_GATE_CONFIRM_FULL", "0")
+    f, calls, fixes = _gate_scope_rig(monkeypatch, tmp_path, [
+        {"passed": False, "checks": _UT_FAIL, "nodes": ["tests/ut/x.py::t1"]},
+        {"passed": True},
+    ])
+    assert f._final_quality_gate() is True
+    assert len(calls) == 2 and calls[1] is not None
+    assert len(fixes) == 1
+
+
+def test_gate_loop_harness_only_failure_buys_no_fix_round(monkeypatch,
+                                                          tmp_path):
+    # An environment failure cannot be fixed by an adapter: stop, don't
+    # spend the 5 rounds (run 47029546736 spent 18 on sitecustomize shims).
+    f, calls, fixes = _gate_scope_rig(monkeypatch, tmp_path, [
+        {"passed": False, "harness_only": True,
+         "checks": [{"name": "mypy", "passed": False,
+                     "detail": "unrecoverable mypy fatal",
+                     "harness_error": True, "violations": []}]},
+    ])
+    assert f._final_quality_gate() is False
+    assert len(calls) == 1
+    assert fixes == []
+
+
 def test_gate_loop_legacy_fallback_when_disabled(monkeypatch, tmp_path):
     # MAIN2MAIN_EXTENDED_E2E=0 escapes to the legacy 23-case regression
     # e2e (same-tree retry + revert semantics); the wide gate e2e is
