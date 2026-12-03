@@ -174,6 +174,16 @@ pre-change behavior from memory.
   MAY be grepped/section-read when a violation's excerpt was truncated —
   that log exists precisely for you
 - Do NOT treat ModuleNotFoundError or missing NPU/GPU from local commands as adaptation failures
+- **Runtime-only compatibility shims must stay mypy-clean.** A
+  `setattr(module, "Name", obj)`, module-level attribute assignment, or
+  `sys.modules` patch runs fine but is invisible to mypy — it reports
+  `Module has no attribute "Name"` and pre_ci fails the attempt even when
+  UT pass. Every such shim MUST carry a static escape hatch: annotate the
+  target as `Any` (`_mod: Any = ...`) before the assignment, or put
+  `# type: ignore[attr-defined]` on the exact line. Never respond to that
+  error by deleting the shim or the reference — the runtime import then
+  breaks. (run 46925603949: two `attr-defined` lines from a
+  `torch._opaque_base` stub exhausted all 5 pre_ci attempts.)
 - **NEVER modify anything under tests/e2e/ — E2E test cases (assertions, golden values, parametrizations) are frozen.** Edits there are automatically reverted and the attempt is voided; adapt the `vllm_ascend/` source instead. `tests/ut/` is different: when this step's upstream contract change makes an assertion or mock stale, updating it is REQUIRED, not optional (see the UT rules below).
 - **"matched the known baseline (not blocking)" is not a verdict that a
   failure is unrelated to this step.** It only means the run will not fail on

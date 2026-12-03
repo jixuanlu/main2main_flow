@@ -131,6 +131,78 @@ def _filter_upstream_links(links: list[str], chunk_shas: set[str]) -> list[str]:
     return kept
 
 
+_MYPY_CODE_RE = re.compile(r"\[([a-z0-9-]+)\]\s*$")
+
+# mypy error code -> usual cause + standard fix.  The adapter cannot run
+# mypy (the SKILL forbids it), so a bare "Module has no attribute X" leaves
+# it guessing: run 46925603949 burned all 5 pre_ci attempts on two
+# [attr-defined] lines produced by a runtime stub that ran fine.
+_MYPY_CODE_FIXES: dict[str, str] = {
+    "attr-defined": (
+        "Dynamic attribute injection (setattr / module attribute assignment / "
+        "sys.modules patching) is invisible to mypy. Standard fix: annotate the "
+        "target as Any (``_mod: Any = ...``) before the assignment, or put "
+        "``# type: ignore[attr-defined]`` on the exact line. Do NOT delete the "
+        "shim or the reference — the runtime import would then break."),
+    "import-not-found": (
+        "The module is absent from this target tree. Import it inside the "
+        "``vllm_version_is`` branch that needs it, or lazily at the use site; "
+        "never at module level."),
+    "import": (
+        "The symbol is missing in one target tree. Import it inside the "
+        "``vllm_version_is`` branch or at the use site."),
+    "arg-type": (
+        "Upstream changed a parameter type/signature. Grep the upstream "
+        "definition and align the call site with it."),
+    "union-attr": (
+        "A value is Optional/union but used without narrowing. Add an "
+        "``assert x is not None`` or a branch that narrows the type."),
+    "override": (
+        "The base-class signature changed. Match the new signature in the "
+        "override (same parameter names/types)."),
+    "assignment": (
+        "The declared type and the assigned value disagree. Align the "
+        "annotation with the actual upstream type (grep its definition)."),
+    "call-arg": (
+        "A call passes the wrong number/name of arguments. Align it with the "
+        "upstream signature the call targets."),
+}
+
+
+def _mypy_guidance(violations: list[str]) -> str:
+    """Render per-error-code cause/fix guidance for a failing mypy check.
+
+    The adapter receives the raw mypy lines but cannot run mypy itself, so
+    without the code's usual cause it guesses (run 46925603949 deleted the
+    reference five times instead of adding ``Any``).  Group the violations
+    by their ``[code]`` suffix and append the canned fix.
+    """
+    by_code: dict[str, list[str]] = {}
+    for v in violations:
+        m = _MYPY_CODE_RE.search(v.strip())
+        if not m:
+            continue
+        by_code.setdefault(m.group(1), []).append(v.strip())
+    if not by_code:
+        return ""
+    parts = ["# mypy error-code guidance", "",
+             "Each failing line below carries an error code. The usual cause "
+             "and the standard fix:", ""]
+    for code in sorted(by_code):
+        lines = by_code[code]
+        parts.append(f"## [{code}] — {len(lines)} line(s)")
+        parts.append("")
+        parts.append(_MYPY_CODE_FIXES.get(
+            code,
+            "No canned guidance for this code — read the message and align "
+            "the declaration/use it names."))
+        parts.append("")
+        for ln in lines[:5]:
+            parts.append(f"- `{ln}`")
+        parts.append("")
+    return "\n".join(parts)
+
+
 def _resolve_test_cases() -> list[str] | None:
     """Merge test cases from env, allowlist, and blocklist.
 
@@ -2974,6 +3046,24 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 ts_print(f"[ai_analysis] {step_id}: pre_ci FAILED ({len(failures)} check(s)):")
                 for f in failures:
                     ts_print(f"  {f}")
+                # Give the adapter the failing error code's cause + standard
+                # fix.  It cannot run mypy, so "Module has no attribute X"
+                # alone sends it guessing (run 46925603949: 5 attempts on two
+                # attr-defined lines from a runtime stub that ran fine).
+                mypy_check = next(
+                    (c for c in check_result.get("checks", [])
+                     if c.get("name") == "mypy"
+                     and not c.get("passed", True)
+                     and not c.get("skipped", False)), None)
+                if mypy_check:
+                    guidance = _mypy_guidance(
+                        mypy_check.get("violations") or [])
+                    if guidance:
+                        mypy_guide_path = step_dir / "mypy-error-guidance.txt"
+                        mypy_guide_path.write_text(guidance, encoding="utf-8")
+                        error_logs.append(str(mypy_guide_path))
+                        ts_print(f"[ai_analysis] {step_id}: appended mypy "
+                                 f"error-code guidance ({mypy_guide_path.name})")
                 # Harness/env errors (e.g. an unrecoverable mypy fatal whose
                 # target does not exist in this baseline tree) are not
                 # fixable by the adapter: retrying it would burn the next
