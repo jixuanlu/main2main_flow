@@ -29,8 +29,8 @@ Both repos must be real git checkouts (or HTTPS URLs that will be cloned into `w
   - `ci_config_guard.py` — CI-config write guard (run 35513059821: the adapter "fixed" failing UT by editing a nightly workflow yaml; GitHub rejected the push 6/6 on PAT workflow scope). Whitelist policy (2026-09-21): under `.github/` only `vllm-main-verified.commit` and `vllm-release-tag.commit` may change — everything else (workflows, composite actions, CODEOWNERS, templates) is guarded, deliberately broader than GitHub's own workflow-scope check. Three mechanical layers: brackets every opencode adapter session with a snapshot/restore so a CI-config cheat can't be verified green, strips the dir at both squash chokepoints, and the push preflight aborts loudly on a committed one
   - `detect_commits.py`, `plan_steps.py` — commit detection and planning (impact routing via vllm-report MCP `get_commit_impact_batch`)
   - `commit_ref.py` — replace the pinned verified-commit SHA across tracked vllm-ascend files
-  - `pre_ci_check.py` — per-step: version strings, temp files, format, broken imports (module + symbol against BOTH vllm trees: main + pinned release worktree), mypy (main 3.10/3.11/3.12 + release 3.10), CPU-UT (main batch); a missing release worktree emits a skipped `release_lane` entry instead of failing
-  - `final_quality_gate.py` — push-time gate: format + mypy (both vllm trees) + CPU-UT (`ut_check.py`, main batch + release batch with `VLLM_VERSION=<tag>`, known-failure baseline allowlist; per-file isolation with fake npu-smi)
+  - `pre_ci_check.py` — per-step: version strings, temp files, format, broken imports (module + symbol against BOTH vllm trees: main + pinned release worktree), maintainability; mypy (main 3.10/3.11/3.12 + release 3.10) and CPU-UT are recorded as `skipped`/`deferred` unless `MAIN2MAIN_PRE_CI_STATICS=1`; a missing release worktree emits a skipped `release_lane` entry instead of failing
+  - `final_quality_gate.py` — push-time gate and, by default, the ONLY mypy/CPU-UT executor: format + mypy (both vllm trees) + CPU-UT (`ut_check.py`, main batch + release batch with `VLLM_VERSION=<tag>`, known-failure baseline allowlist; fake npu-smi). Accepts a reduced `scope` (failed checks only, UT narrowed to `failed_nodes`) followed by a mandatory full confirmation round; `harness_error`-only failures stop the fix loop
   - `release_ut_baseline.json` — CPU-UT node IDs known to fail on the release lane independent of the current adaptation (never block; `MAIN2MAIN_RELEASE_UT_BASELINE=0` shows all)
   - `run_tests.py` — e2e test runner with two schedulers: `rolling` (default) dispatches a suite the moment enough cards are free and re-dispatches on every completion — no round barrier for idle cards to wait behind; dispatch priority is LPT (more cards, then longer estimate, first), or the caller's order under `preserve_order=True`. `rounds` is the legacy batch scheduler (`MAIN2MAIN_TEST_SCHEDULER=rounds` restores it). Device-overriding tests get an exclusive reserved window (their hardcoded physical 0..N-1); pair alignment still applies
   - `extended_e2e.py` — gate main-e2e case selection: the fixed curated `extended_e2e` policy key (runtime guards against allowlist drift/upstream skip_tests/`_310p` suites/missing files), the `MODE=full` tree-scan resolver (`tests/e2e/pull_request/**/test_*.py` minus `skip_tests`/fixed-set/`_310p`/blocklist), and import-closure tiering + estimated-time ordering
@@ -77,9 +77,20 @@ fix attempt on a single-suite blocker.
 
 Inside `_ai_analysis`, the attempt loop (up to 3×):
 1. **adapter** (role=adapter) — generates adaptations, consults vllm-report via MCP
-2. `run_check` — per-step pre-CI: version_strings, temp_files, broken_imports, format, and (when a vllm checkout is available) mypy + CPU-UT
+2. `run_check` — per-step pre-CI: version_strings, temp_files, broken_imports, format, maintainability. mypy + CPU-UT are **deferred to the final quality gate** (`MAIN2MAIN_PRE_CI_STATICS=0`, default since 2026-12-03) and recorded as `skipped` with `deferred: true`; `=1` restores the per-attempt statics
 3. **adapter-qa** — independent AI review (separate opencode session, no generator context)
 4. All pass → break. Any fail → retry with **adapter-fix** (role=adapter-fix, with error_logs inlined).
+
+**Why the statics moved** (run 47029546736: 0/4 steps, no PR): every
+attempt paid a full 27k-test CPU batch plus three mypy versions
+(~10-12 min), and the run's 19 attempts spent ~3.5 h of CPU for 21.7 min
+of real e2e — the gate would have proven the same thing once.  Deferring
+does NOT weaken certification: the gate still runs format + mypy (both
+trees) + CPU-UT (both lanes) on the cumulative diff, and a red gate still
+blocks the push.  Two knobs keep it honest: `MAIN2MAIN_PRE_CI_STATICS=1`
+restores per-step statics when bisecting which step broke a type
+contract, and the gate warns when it is the only executor while
+`MAIN2MAIN_UT_GATE=0` disables UT there too (then UT runs nowhere).
 
 **Tree durability** (run 46925603949: 0/4 steps, no PR): `format.sh ci`
 runs pre-commit `--fix` hooks BEFORE mypy, so a GREEN `format` check can
@@ -106,13 +117,23 @@ released — idle cards never wait behind the slowest suite of a batch
 device-time into 42 min of wall).  `MAIN2MAIN_TEST_SCHEDULER=rounds`
 restores the batch scheduler.
 
-The same checks re-run once at push time in the final quality gate
+The same checks run ONCE at push time in the final quality gate
 (`final_quality_gate.py`) on the CUMULATIVE diff, fixing failures via
 adapter-fix (max 5 rounds) and re-running e2e to confirm no regression.
+Because the per-step statics are deferred, this gate is the only place
+mypy/UT execute — so a failed round hands the adapter the failing check's
+full log (`ut_gate.log`) alongside `quality_gate.json`, and the next round
+is REDUCED: only the checks that failed re-run, UT only the node IDs it
+failed (`failed_scope_from`).  A green reduced round is never the final
+word: it is confirmed by one full certification pass on the same tree
+(`MAIN2MAIN_GATE_CONFIRM_FULL=0` opts out).  A failure whose checks all
+report `harness_error` (unreadable mypy target, broken environment) stops
+the loop instead of buying 5 adapter rounds.
 The gate's UT runs TWO batches: main tree, plus the pinned release worktree
 with `VLLM_VERSION=<tag>` (release-lane failures matching
-`release_ut_baseline.json` never block).  `MAIN2MAIN_UT_GATE=0` disables UT
-in the gate.
+`release_ut_baseline.json` never block); a reduced round only re-runs the
+release batch when the release lane produced the failure.
+`MAIN2MAIN_UT_GATE=0` disables UT in the gate.
 
 After the main-lane e2e is green, the gate also runs a release-tag e2e
 SMOKE (8 nodes from `test_policy.json` `release_smoke`, ~12min): run_tests
@@ -230,7 +251,9 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_KEEP_BRANCH` | Skip `git reset --hard origin/main` in vllm-ascend setup. |
 | `PR_LABELS` | Comma-separated labels for created PR (default: `main2main`). |
 | `PR_DRAFT` | Create draft PR (default: `true`). |
-| `MAIN2MAIN_UT_GATE` | `0` disables UT in the final quality gate (default: `1`). |
+| `MAIN2MAIN_PRE_CI_STATICS` | `1` restores per-step mypy + CPU-UT (default: `0` — deferred to the final quality gate, recorded as `skipped`/`deferred`). |
+| `MAIN2MAIN_UT_GATE` | `0` disables UT in the final quality gate (default: `1`). With `PRE_CI_STATICS=0` this means UT runs nowhere — the gate prints a warning. |
+| `MAIN2MAIN_GATE_CONFIRM_FULL` | `0` skips the full certification pass after a green REDUCED gate fix round (default: `1`; skipping it accepts that the un-rerun checks are unverified). |
 | `MAIN2MAIN_RELEASE_GATE` | `0` skips all release-lane validation: no release worktree use in pre_ci/gate (default: `1`; the worktree is still built). |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | `0` disables the `release_ut_baseline.json` allowlist — release-lane UT failures then block (default: `1`). |
 | `MAIN2MAIN_RUN_TESTS_REMOTE` | Run tests on a remote host via SSH (`user@host` or `env`). |

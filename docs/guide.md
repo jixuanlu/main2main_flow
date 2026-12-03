@@ -132,6 +132,8 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `MAIN2MAIN_RUN_TESTS_REMOTE` | 在远程主机上执行 e2e（`user@host` 或 `env`） | — |
 | `MAIN2MAIN_REMOTE_HOST`、`MAIN2MAIN_REMOTE_CONTAINER` | SSH 主机和容器名，远程 e2e 用 | — |
 | `MAIN2MAIN_UT_GATE` | 设为 `0` 跳过质量门禁中的 UT 检查（仅 format + mypy） | `1` |
+| `MAIN2MAIN_PRE_CI_STATICS` | 设为 `1` 恢复每步 pre-CI 的 mypy + CPU-UT（默认 `0`：推迟到最终质量门禁，pre-CI 记为 `skipped`/`deferred`） | `0` |
+| `MAIN2MAIN_GATE_CONFIRM_FULL` | 设为 `0` 跳过"减量修复轮转绿后必须全量确认"的全量轮（跳过即接受未重跑项未验证） | `1` |
 | `MAIN2MAIN_RELEASE_GATE` | 设为 `0` 跳过所有 release-lane 校验（pre-CI/gate 不使用 release worktree；worktree 本身仍会构建） | `1` |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | 设为 `0` 关闭 `release_ut_baseline.json` allowlist——release-lane UT 失败将阻塞 push | `1` |
 | `MAIN2MAIN_RELEASE_TEST_CASES` | 空白分隔的 e2e node 列表，覆盖 gate 的 release-tag smoke 测试集（默认取 `test_policy.json` 的 `release_smoke` 键；设为空则整体禁用 smoke） | policy |
@@ -205,15 +207,18 @@ vllm-ascend 用 `.github/vllm-main-verified.commit`（fallback 到 `docs/source/
 
 将 base 到 target 之间所有修改了 `vllm/` 目录的 commit 拆分为若干"步骤"（step）。拆分目的是控制每一步的改动量，避免单次适配涉及过多文件变化导致 AI 分析不准或 CI 定位困难。
 
-**分组算法**：
+**分组算法**（以 UTC 日历天为硬边界）：
 
-1. `git log --reverse base..target` 按时间正序列出所有 commit
+1. `git log --reverse base..target` 按时间正序列出所有 commit，取 committer epoch 换算成 **UTC 日历天**（不用 author date——rebase/merge 后顺序会乱，按天分桶会把积压拆碎）
 2. 对每个 commit，使用 `git diff-tree --numstat` 仅统计 `vllm/` 目录下的增删行数
-3. 跳过未修改 `vllm/` 的 commit（docs、tests、CI 脚本等不纳入步骤规划）
-4. **impact 分析路由**：若 vllm-report 数据可用，通过 MCP `get_commit_impact_batch` 批量查询每个 commit 是否影响 vllm-ascend（`ascend_affected`）。不影响 ascend 的 commit 记 0 行（`_effective_lines`），仅并入步骤推进 verified.commit，adapter 会把它判为 no-op
-5. 分组规则（按优先级）：
-   - **超大 commit 单独成步**：单个 commit 的 effective lines > `MAIN2MAIN_LINE_BUDGET`（默认 2000）时单独成步
-   - **累积分组**：其余 commit 累积到当前步，当累积的 effective lines 超过 `MAIN2MAIN_LINE_BUDGET`（默认 2000），或 commit 数量超过 `MAIN2MAIN_COMMIT_BUDGET`（默认 35）时，将当前批次封装为一步，重新开始累积
+3. **impact 分析路由**：若 vllm-report 数据可用，通过 MCP `get_commit_impact_batch` 批量查询每个 commit 是否影响 vllm-ascend（`ascend_affected`）。不影响 ascend 的 commit 记 0 行（`_effective_lines`），仅并入步骤推进 verified.commit，adapter 会把它判为 no-op。未修改 `vllm/` 的 commit（docs、tests、CI 脚本）同样保留在计划里——effective lines 为 0，但仍计入当天的 commit 数
+4. 把连续的 commit 按日历天分桶（每天一个桶）
+5. 每个桶（天）单独决策：
+   - 当天累计 effective lines ≤ `MAIN2MAIN_LINE_BUDGET`（默认 2000）**且** commit 数 ≤ `MAIN2MAIN_COMMIT_BUDGET`（默认 35）→ **整天作为 1 步**
+   - 否则按 effective lines **均分**成 `MAIN2MAIN_MAX_STEPS_PER_DAY`（默认 2）步——这是硬上限，一天永远不拆出超过 2 步（代价是失败二分变粗，收益是每天最多 2 轮 e2e+UT 验证；更细的线性累加会让 5 天积压碎成 24 步来回弹跳）
+   - 当天只有 1 个 commit，或当天 effective lines 为 0（全是 no-op）→ 直接 1 步
+
+> 注意：不是"每 2000 行线性累加"。`LINE_BUDGET`/`COMMIT_BUDGET` 只决定**当天是 1 步还是拆成 2 步**，天与天之间不合并（一个 step 不会横跨多天）。
 
 若所有 commit 都未修改 `vllm/`，会生成一个覆盖整个范围的 no-op step，确保 `verified.commit` 推进、e2e 仍会跑。
 
@@ -261,7 +266,9 @@ agent 在 `agents/adapter/SKILL.md` 模板中接收完整任务上下文，包�
 - **mypy**：`_check_mypy`（仅传入 `vllm_path` 时），lint 等价隔离 venv（持久复用，`MAIN2MAIN_MYPY_VENV`，默认 `workspace/mypy_venv`，与 UT venv 同一 marker/重建模式），main 树跑 3 个 python 版本（3.10/3.11/3.12）；提供 release worktree（`vllm_release_path`，由 flow 构建 pinned release tag 的 `workspace/repos/vllm-release`）时**追加 release 树 pass（仅 3.10）**——同一 call site main 树干净、release 树报 `Missing positional argument` 正是 dataclass 契约漂移的特征（PR #16296 类失败可静态抓住）
 - **ut**：`_check_ut`（仅传入 `vllm_path` 时），main vllm 版本的 CPU-UT batch（见 Step 3c 的 UT 说明；release 批仅在 final gate 跑，pre-CI 不跑）
 
-mypy 与 UT 在 `ThreadPoolExecutor(max_workers=2)` 中**并行执行**（release mypy pass 在 mypy worker 内串行追加，峰值资源不变）。UT 使用**持久 venv**（`MAIN2MAIN_UT_VENV`，默认 `workspace/ut_venv`），跨 attempt、跨 step 创建或复用（venv 内记录的 numpy spec 与本次从 triton-ascend 读到的 spec 一致才复用，否则重建）；完整 pytest 日志写 `ut_full.log`，`log_path`/`venv_python` 键随 `pre_ci_check.json` 输出。UT 与 mypy 检查在每个 step 的 pre-CI 阶段就会执行，让类型/单测回归提前到每一步暴露；push 前的 final quality gate 会在最终累积 diff 上再统一执行一遍（见 Step 3c）。
+> **默认推迟**（`MAIN2MAIN_PRE_CI_STATICS=0`，2026-12-03 起）：mypy 与 UT **不在每步 pre-CI 执行**，而是记为 `skipped: true, deferred: true`，`detail` 指向最终质量门禁。原因：每次 attempt 都付一次完整 27k UT + 3 个 mypy 版本（约 10–12 分钟），run 47029546736 的 19 次 attempt 烧掉约 3.5 小时 CPU 换来 21.7 分钟真实 e2e，而门禁只要在**累积 diff** 上跑一次就能证明同样的事。设 `MAIN2MAIN_PRE_CI_STATICS=1` 可恢复每步静态检查（排查"哪一步破坏类型契约"时用）。门禁失败修复轮只重跑上轮失败的检查项（mypy 挂了只跑 mypy、UT 挂了只跑失败 node），减量轮转绿后必须在同一棵树跑一次全量确认（`MAIN2MAIN_GATE_CONFIRM_FULL=0` 可显式关闭，但等于接受未重跑项未验证）。
+
+mypy 与 UT（在 `MAIN2MAIN_PRE_CI_STATICS=1` 或门禁内）在 `ThreadPoolExecutor(max_workers=2)` 中**并行执行**（release mypy pass 在 mypy worker 内串行追加，峰值资源不变）。UT 使用**持久 venv**（`MAIN2MAIN_UT_VENV`，默认 `workspace/ut_venv`），跨 attempt、跨 step 创建或复用（venv 内记录的 numpy spec 与本次从 triton-ascend 读到的 spec 一致才复用，否则重建）；完整 pytest 日志写 `ut_full.log`（门禁写 `ut_gate.log`/`ut_gate_reduced.log`，避免减量轮截断全量证据），`log_path`/`venv_python` 键随 `pre_ci_check.json` 输出。push 前的 final quality gate 在最终累积 diff 上统一执行（见 Step 3c）。
 
 release worktree 缺失（构建失败或 `MAIN2MAIN_RELEASE_GATE=0`）时，`run_check` 输出一条 `release_lane` 伪 check（`skipped: true`，detail 说明原因）——缺席有记录、永不 fail step。
 
@@ -354,18 +361,20 @@ release worktree 缺失（构建失败或 `MAIN2MAIN_RELEASE_GATE=0`）时，`ru
 
 ### Step 3c — `_final_quality_gate`
 
-push 前执行的质量门禁。只要本 run 完成了 ≥1 步就会执行（包括后续步骤失败的中途 run），并且**先重新 checkout 到 `last_verified_commit`**——门禁验证的是"已通过步骤的累积状态"，而不是包含损坏改动的树。在**最终累计 diff** 上复刻 CI 的三个检查（format / mypy / UT）。
+push 前执行的质量门禁。只要本 run 完成了 ≥1 步就会执行（包括后续步骤失败的中途 run），并且**先重新 checkout 到 `last_verified_commit`**——门禁验证的是"已通过步骤的累积状态"，而不是包含损坏改动的树。在**最终累计 diff** 上复刻 CI 的三个检查（format / mypy / UT）。由于每步 pre-CI 默认已把 mypy/UT 推迟（`MAIN2MAIN_PRE_CI_STATICS=0`），**这里默认是整轮 run 唯一执行 mypy/CPU-UT 的地方**——所以失败时 `error_logs` 必须带上失败检查的完整日志（`quality_gate.json` 只有摘要），否则 adapter 无从修起。
 
 两个预算相互独立：
 
 - **静态 fix 预算（5 轮，静态与 release smoke own-diff 共享）**：format/mypy/UT/release smoke 失败进入 adapter fix 模式，每轮 fix 后重新确认（最后一轮的 fix 也会被复验——从未复验的 fix 与失败无法区分，run 31691299310 的教训）。静态检查按工作树 diff sha 记忆化：revert 后树与已通过版本字节一致时不再重跑
 - **回归 e2e 预算（4 次）**：当最后一步没有通过 per-step e2e（no-op 判定可能出错或 e2e 失败）时触发。首次失败先在同一棵树上重试一次（抖动的回归不应直接毁掉 gate 的修复成果，连续两次失败才证明是确定性的）
 
+**减量修复轮（`failed_scope_from`）**：第一轮全量；失败后下一轮只重跑上一轮失败的检查项——mypy 挂了只跑 mypy（并收窄到报错的 python 版本 / 只在 release 树报错才跑 release 树 pass），UT 挂了只跑 `quality_gate.json` 里记录的 `failed_ut_nodes`（`_check_ut(node_ids=...)`，秒级而不是 10 分钟），`format` 永远跑（它的 `--fix` hook 会改树，后续检查必须看到 hook 后的树）。代价是**减量轮永远不是最终裁决**：UT 子集改变单进程 collection 顺序，既可能掩盖也可能制造污染型失败，所以减量轮转绿后必须在同一棵树上跑一次全量确认（`MAIN2MAIN_GATE_CONFIRM_FULL=0` 可显式关闭，等于接受未重跑项未验证）。UT 失败没有 node 粒度（collection 崩溃、超时被杀）时 `ut_nodes` 为空 → 下一轮自动回到全量。所有失败项都标 `harness_error`（mypy 读不到目标文件、环境坏了）时 `harness_only=true`，flow 直接判败、不烧 adapter 轮次（run 47029546736 的 18 轮环境补丁）。日志分别落 `quality_gate/ut_gate.log`（全量）与 `ut_gate_reduced.log`（减量，避免截断全量证据）。
+
 检查内容与 pre-CI 一致：
 
 - **format**：跑完整 `bash format.sh`
 - **mypy**：`_check_mypy` 用 lint 等价的隔离 venv（`--system-site-packages` + 按 triton-ascend metadata 安装匹配的 numpy；持久复用，与 pre-CI 共享同一 `mypy_venv`），main 树 3 个 python 版本各一遍；提供 release worktree 时追加 release 树 pass（仅 3.10），与 pre-CI 双树一致
-- **UT**：`_check_ut`（`ut_check.py`）跑 CPU-UT（全部 `tests/ut/*` 中 CPU 路由的用例），**两个 batch**：main 树 batch + release worktree batch（`VLLM_VERSION=<tag>` 强制 release guard 按 CI release leg 的方式解析；`-k` 额外排除 `test_vllm_version_is`——该用例用 mock env 测 fallback，真设 VLLM_VERSION 必挂）。release 批失败项若命中 `scripts/utils/release_ut_baseline.json` 的 node ID 则**不阻塞**（计数写进 detail、完整日志仍落 `ut_full.log`）；`MAIN2MAIN_RELEASE_UT_BASELINE=0` 关闭 allowlist。每文件独立进程 + 假 npu-smi 注入（PATH 前置一个 `exit 1` 的 npu-smi 脚本，骗过 `tests/ut/conftest.py` 的 mock 检测），持久 venv 复用（与 pre-CI 共享同一 `ut_venv`），每文件 300s 超时。UT batch 内设置 `HF_HUB_OFFLINE=1` + `VLLM_USE_MODELSCOPE=True`，与 PR CI 的 cpu-0 runner 环境对齐。`MAIN2MAIN_UT_GATE=0` 可整体去掉 gate 的 UT 检查
+- **UT**：`_check_ut`（`ut_check.py`）跑 CPU-UT（全部 `tests/ut/*` 中 CPU 路由的用例），**两个 batch**：main 树 batch + release worktree batch（`VLLM_VERSION=<tag>` 强制 release guard 按 CI release leg 的方式解析；`-k` 额外排除 `test_vllm_version_is`——该用例用 mock env 测 fallback，真设 VLLM_VERSION 必挂）。release 批失败项若命中 `scripts/utils/release_ut_baseline.json` 的 node ID 则**不阻塞**（计数写进 detail、完整日志仍落 `ut_full.log`）；`MAIN2MAIN_RELEASE_UT_BASELINE=0` 关闭 allowlist。每文件独立进程 + 假 npu-smi 注入（PATH 前置一个 `exit 1` 的 npu-smi 脚本，骗过 `tests/ut/conftest.py` 的 mock 检测），持久 venv 复用（与 pre-CI 共享同一 `ut_venv`），每文件 300s 超时。UT batch 内设置 `HF_HUB_OFFLINE=1` + `VLLM_USE_MODELSCOPE=True`，与 PR CI 的 cpu-0 runner 环境对齐。`MAIN2MAIN_UT_GATE=0` 可整体去掉 gate 的 UT 检查。减量轮传 `node_ids` 只跑失败用例（结果里带 `reduced: true`），全量轮写 `ut_gate.log`、减量轮写 `ut_gate_reduced.log`。
 
 release-lane 失败的价值：vllm-ascend PR CI 的 mypy/cpu-ut 只跑 main pin，release leg 只有 e2e——release 侧的 dataclass 契约漂移（如 PR #16296 的 `InputBatch.max_seq_len_np`）以前只能等昂贵的 e2e 矩阵暴露，现在 release mypy pass + release UT batch 在 push 前静态/廉价地抓住。
 

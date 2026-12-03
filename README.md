@@ -12,7 +12,10 @@ drives that whole loop:
   critic loop, up to 5 attempts), then real NPU e2e tests on a pinned
   ≤3-round schedule (failure retries up to 3, plus a stop-loss when a fix
   round leaves the blocking set unchanged); no-op steps skip e2e
-- a push-time quality gate re-runs format + mypy + CPU-UT on the final diff
+- a push-time quality gate runs format + mypy + CPU-UT on the final diff —
+  by default the ONLY place mypy/CPU-UT execute, since per-step attempts
+  deferred them (they cost ~10 min per attempt); fix rounds are reduced to
+  the failing checks/nodes and confirmed with one full pass
   (runs on every run that completed ≥1 step, including partial failures;
   a gate failure blocks the push)
 - lessons from fix rounds are persisted back to vllm-report for future runs
@@ -108,6 +111,8 @@ kickoff --vllm-path ... --vllm-ascend-path ...
 | `MAIN2MAIN_UT_SKIP_A2` | CPU-UT only, skip the A2 NPU UT batch | `false` |
 | `MAIN2MAIN_UT_VENV` | persistent CPU-UT venv dir (reused across attempts) | `workspace/ut_venv` |
 | `MAIN2MAIN_UT_GATE` | set `0` to drop UT from the quality gate | `1` |
+| `MAIN2MAIN_PRE_CI_STATICS` | set `1` to restore per-step mypy + CPU-UT (default defers them to the gate) | `0` |
+| `MAIN2MAIN_GATE_CONFIRM_FULL` | set `0` to skip the full pass that confirms a green reduced gate fix round | `1` |
 | `MAIN2MAIN_WORKSPACE` | workspace root | `<repo>/workspace` |
 | `MAIN2MAIN_REMOTE_HOST` | SSH host running the NPU container | — |
 | `MAIN2MAIN_REMOTE_CONTAINER` | Docker container name on that host | — |
@@ -170,8 +175,8 @@ main2main_flow/
         ├── detect_commits.py
         ├── plan_steps.py
         ├── commit_ref.py             #   verified-commit reference replacement
-        ├── pre_ci_check.py           #   per-step checks (version/temp/imports/format, mypy ∥ UT)
-        ├── final_quality_gate.py     #   push-time gate: format + mypy + UT
+        ├── pre_ci_check.py           #   per-step checks (version/temp/imports/format; mypy/UT deferred)
+        ├── final_quality_gate.py     #   push-time gate: format + mypy + UT (reduced fix rounds)
         ├── ut_check.py               #   CPU-UT runner (persistent shared venv, per-file process)
         ├── run_tests.py              #   e2e scheduler/runner (bin-packing rounds, env-flake classification)
         ├── ci_log_summary.py
