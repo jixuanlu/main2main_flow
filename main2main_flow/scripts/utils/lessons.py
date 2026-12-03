@@ -457,6 +457,27 @@ def submit_pre_ci_exhausted_lesson(vllm_report_path: str, step_id: str,
             "version-guarded branch) and confirm with `git diff` that it "
             "survived `format.sh`",
         ]
+    elif not ut_failures_per_attempt and not event_kind:
+        # Since the statics moved to the gate (MAIN2MAIN_PRE_CI_STATICS=0)
+        # an empty trajectory is the NORMAL case: per-step pre_ci only runs
+        # the cheap local checks, so the exhaustion lesson must not claim a
+        # convergence story it has no evidence for.
+        title = (f"{step_id}: pre_ci exhausted — local checks only "
+                 f"(mypy/CPU-UT deferred to the gate)")
+        root_cause = (
+            "Only the cheap per-step checks ran (version strings, temp files, "
+            "broken imports, format). mypy and CPU-UT are deferred to the "
+            "final quality gate, so there is no UT trajectory to converge on "
+            "and no type/test contract was verified at this step — the "
+            "budget went to a LOCAL contract (an import path/symbol, a "
+            "vllm_version_is tag, a temp file, or format).")
+        fix_guidance = [
+            "Re-read the failing check detail in pre_ci_check.json: it names "
+            "a local contract — fix exactly that, do not type-guess",
+            "Do NOT add mypy/UT-driven edits at this stage: statics run once "
+            "at the gate (with reduced re-runs), and their verdicts only "
+            "exist there",
+        ]
     elif ut_failures_per_attempt and not monotone:
         title = f"{step_id}: pre_ci exhausted — the failing set never shrank"
         root_cause = (
