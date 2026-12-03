@@ -605,7 +605,9 @@ def _load_release_baseline() -> set[str]:
 def check_ut(repo: Path, vllm_path: str | Path | None = None,
              vllm_release_path: str | Path | None = None,
              release_tag: str = "",
-             known_failures: set[str] | None = None) -> dict:
+             known_failures: set[str] | None = None,
+             node_ids: list[str] | None = None,
+             log_path: Path | str | None = None) -> dict:
     """Run the CPU-UT batch, aligned with CI's single-process execution.
 
     Runs the same CPU-routed tests/ut/* files as CI's CPU runner
@@ -633,6 +635,20 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     ``test_schedule_body_matches_pinned_release_tag`` is excluded on BOTH
     batches — see ``_BALANCE_TAG_BODY_TEST``.
 
+    ``node_ids`` runs a REDUCED batch: the given node IDs (or file paths)
+    replace the whole ``tests/ut`` file list.  The gate's fix loop uses it
+    to re-run only what failed in the previous round (~seconds instead of
+    ~10 min for 27k tests) and then confirms GREEN reduced rounds with one
+    full batch on the same tree — a reduced run changes the single-process
+    collection order, so it can both hide and manufacture pollution-driven
+    failures and must never be the final word.  A reduced round whose
+    failures carry no node granularity (collection crash, timeout) reports
+    none, which makes the caller fall back to the full batch.
+
+    ``log_path`` overrides where the pytest transcript lands (default
+    ``<ut venv>``/ut_full.log).  The gate passes its own path so a reduced
+    round never truncates the full-batch log the fix adapter may need.
+
     Env mirrors CI: venv with --system-site-packages + numpy==1.26.4
     (from triton-ascend metadata) + PYTHONPATH=ascend:vllm.  torch_npu
     is mocked by conftest, so the venv python's C-extension issue that
@@ -654,6 +670,17 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
 
     ts_print(f"\n[pre_ci] ut: collected {len(cpu_files)} CPU test files "
              f"(single process, NPU-convention a2/ and a3_2/ excluded)")
+
+    # Reduced re-run (the gate's fix loop): target only the node IDs the
+    # previous round failed.  The batch is one pytest process either way, so
+    # this is the same lane shape with a narrower target list — see the
+    # ``node_ids`` docstring for why it is never the final word.
+    reduced = bool(node_ids)
+    pytest_targets = list(node_ids) if node_ids else list(cpu_files)
+    if reduced:
+        ts_print(f"[pre_ci] ut: REDUCED re-run — {len(pytest_targets)} "
+                 f"node/file target(s) from the previous round (full batch "
+                 f"is {len(cpu_files)} files)")
 
     # Read numpy constraint from triton-ascend metadata (mirror _check_mypy).
     target_numpy_spec = _triton_numpy_spec()
@@ -693,7 +720,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
 
     # Full pytest stdout is persisted here so the adapter (fix mode) can
     # grep complete tracebacks when a violation's excerpt was truncated.
-    log_path = (venv_dir or WORKSPACE_DIR) / UT_FULL_LOG_NAME
+    # Callers that run several flag-scoped batches (the gate: full, then
+    # reduced rounds) pass their own path so the full log survives.
+    if log_path is None:
+        log_path = (venv_dir or WORKSPACE_DIR) / UT_FULL_LOG_NAME
+    else:
+        log_path = Path(log_path)
 
     fake_bin_dir = _make_fake_npu_smi()
     # Defined before the try so the finally below can always restore, even
@@ -796,6 +828,9 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 exclude_expr += " and not test_vllm_version_is"
 
             runs: list[tuple[str, subprocess.CompletedProcess]] = []
+            # A reduced run targets a handful of nodes; 20 min is the full
+            # batch's budget and would let a hung import burn the gate.
+            ut_timeout = 600 if reduced else 1200
             try:
                 # --continue-on-collection-errors: a single file that fails
                 # to import (e.g. an env-specific ModuleNotFoundError) must
@@ -812,15 +847,15 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     [*pytest_cmd, "-q", "--tb=short", "--no-header",
                      "--continue-on-collection-errors",
                      "-p", "main2main_flow.scripts.utils.ut_namespace",
-                     *cpu_files, "-k", exclude_expr],
+                     *pytest_targets, "-k", exclude_expr],
                     cwd=str(repo), capture_output=True, text=True,
-                    env=env, timeout=1200,
+                    env=env, timeout=ut_timeout,
                 )
                 runs.append(("batch", rr))
             except subprocess.TimeoutExpired:
-                ts_print(f"[pre_ci] ut: [{label}] batch TIMEOUT(1200s)")
+                ts_print(f"[pre_ci] ut: [{label}] batch TIMEOUT({ut_timeout}s)")
                 all_files_clean = False
-                details.append(f"{label}/batch: TIMEOUT(1200s)")
+                details.append(f"{label}/batch: TIMEOUT({ut_timeout}s)")
 
             for name, rr in runs:
                 clean = strip_ansi(rr.stdout + rr.stderr)
@@ -884,14 +919,17 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                          f"baseline-matched")
 
         failed_nodes = sorted(set(main_failed_nodes))
+        scope_note = (f"{len(pytest_targets)} re-run node/file target(s)"
+                      if reduced else f"{len(cpu_files)} files")
         if all_files_clean:
-            ts_print(f"\n[pre_ci] ut: OK — all {len(cpu_files)} files clean")
+            ts_print(f"\n[pre_ci] ut: OK — {scope_note} clean")
             return {"violations": [],
-                    "detail": f"UT clean ({len(cpu_files)} files, "
+                    "detail": f"UT clean ({scope_note}, "
                               f"single-process batch)" + baseline_note,
                     "log_path": str(log_path),
                     "venv_python": str(venv_python) if venv_dir else "",
-                    "failed_nodes": failed_nodes}
+                    "failed_nodes": failed_nodes,
+                    "reduced": reduced}
         ts_print(f"\n[pre_ci] ut: {len(all_violations)} NEW failure(s) "
                  f"(blocking):")
         for v in all_violations[:20]:
@@ -903,7 +941,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                           + "; ".join(details) + baseline_note,
                 "log_path": str(log_path),
                 "venv_python": str(venv_python) if venv_dir else "",
-                "failed_nodes": failed_nodes}
+                "failed_nodes": failed_nodes,
+                "reduced": reduced}
     finally:
         # The venv persists across attempts/steps (recreated only on numpy
         # spec mismatch) — only the throwaway fake-bin dir is deleted here.

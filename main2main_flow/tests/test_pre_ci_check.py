@@ -618,8 +618,9 @@ def test_final_gate_runs_fresh_mypy_and_tests_import_audit(
         calls.append(kw)
         return {"violations": [], "detail": "mypy clean"}
 
-    monkeypatch.setattr(fqg, "_check_format",
-                        lambda r: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(
+        fqg, "_check_format",
+        lambda r, **kw: {"violations": [], "detail": "clean"})
     monkeypatch.setattr(fqg, "_check_mypy", fake_mypy)
     monkeypatch.setattr(fqg, "_check_ut",
                         lambda *a, **k: {"violations": [], "detail": "clean"})
@@ -655,8 +656,9 @@ def test_final_gate_fails_on_missing_vllm_import_in_tests(
                     "detail": "1 mypy issue(s) (main/3.10)"}
         return {"violations": [], "detail": "mypy clean"}
 
-    monkeypatch.setattr(fqg, "_check_format",
-                        lambda r: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(
+        fqg, "_check_format",
+        lambda r, **kw: {"violations": [], "detail": "clean"})
     monkeypatch.setattr(fqg, "_check_mypy", fake_mypy)
     monkeypatch.setattr(fqg, "_check_ut",
                         lambda *a, **k: {"violations": [], "detail": "clean"})
@@ -694,3 +696,35 @@ def test_check_format_timeout_is_not_retried(monkeypatch,
     assert len(calls) == 1
     assert "TIMED OUT" in result["detail"]
     assert any("timed out" in v for v in result["violations"])
+
+
+def test_run_check_statics_deferred_records_skipped(monkeypatch,
+                                                   tmp_path: Path) -> None:
+    """MAIN2MAIN_PRE_CI_STATICS=0 records mypy/ut as DEFERRED, never green."""
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    called: list[str] = []
+    monkeypatch.setattr(pre_ci_check, "_check_mypy",
+                        lambda *a, **k: called.append("mypy")
+                        or {"violations": []})
+    monkeypatch.setattr(pre_ci_check, "_check_ut",
+                        lambda *a, **k: called.append("ut")
+                        or {"violations": []})
+
+    result = pre_ci_check.run_check(repo, "v0.27.1",
+                                    vllm_path=tmp_path / "vllm",
+                                    statics=False)
+
+    assert result["all_passed"] is True
+    # Deferral must not merely skip the work — the checks must be absent
+    # from the run entirely (a deferred mypy that still runs is the bug).
+    assert called == []
+    by_name = {c["name"]: c for c in result["checks"]}
+    for name in ("mypy", "ut"):
+        assert by_name[name]["skipped"] is True
+        assert by_name[name]["deferred"] is True
+        assert "final quality gate" in by_name[name]["detail"]
+    # The cheap local checks still ran.
+    for name in ("version_strings", "temp_files", "format", "maintainability"):
+        assert name in by_name
+

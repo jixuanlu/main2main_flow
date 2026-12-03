@@ -1583,17 +1583,27 @@ def _check_maintainability(added_lines: list[dict[str, str]]) -> dict:
 def run_check(ascend_path: str | Path, release_tag: str,
               vllm_path: str | Path | None = None,
               vllm_release_path: str | Path | None = None,
-              artifact_dir: str | Path | None = None) -> dict:
+              artifact_dir: str | Path | None = None,
+              statics: bool = True) -> dict:
     """Run pre-CI checks on the vllm-ascend working tree.
 
     Returns a dict with 'all_passed' (bool) and 'checks' (list of check results).
     If `vllm_path` is provided, also verifies that any new ``from vllm.X``
     imports in changed Python files reference modules that actually exist,
-    and runs the mypy + CPU-UT gates (main vllm version) so type and
-    unit-test regressions are caught at every step instead of only at the
-    final quality gate.  If `vllm_release_path` is also provided, mypy runs
-    a second pass against the release tree and imported SYMBOLS must exist
-    there too (unguarded main-only imports crash the release lane).
+    and (with ``statics=True``) runs the mypy + CPU-UT gates (main vllm
+    version).  If `vllm_release_path` is also provided, mypy runs a second
+    pass against the release tree and imported SYMBOLS must exist there too
+    (unguarded main-only imports crash the release lane).
+
+    ``statics=False`` defers mypy + CPU-UT to the final quality gate and
+    records them as ``skipped`` (never failing) with a detail pointing at
+    the gate.  Every attempt used to pay a full 27k-test CPU batch plus
+    three mypy versions (~10-12 min), and a step that needed 19 attempts
+    burned ~3.5 h of CPU time that proved nothing the gate would not have
+    proven once: run 47029546736 spent 4h51m wall clock for 21.7 min of
+    real e2e.  The per-attempt checks that stay are the cheap, local ones
+    (version strings, temp files, broken imports, format, maintainability),
+    plus the release-lane ``release_lane``/import entries.
 
     `artifact_dir` (the step directory) is where the format check writes its
     before/after tree patches when an auto-fix hook rewrote the working tree;
@@ -1699,7 +1709,37 @@ def run_check(ascend_path: str | Path, release_tag: str,
         "advisories": maint["advisories"],
     })
 
-    if vllm_path:
+    if vllm_path and not statics:
+        # Statics are deferred to the final quality gate (MAIN2MAIN_PRE_CI_STATICS=0).
+        # They are recorded as skipped, never as passed-with-no-work, so no
+        # consumer can mistake "not run here" for "verified green": the gate
+        # runs the full certification pass (3 mypy versions + release lane +
+        # CPU-UT main/release batches) on the cumulative diff before push.
+        deferred = ("deferred to the final quality gate "
+                    "(MAIN2MAIN_PRE_CI_STATICS=0)")
+        checks.append({
+            "name": "mypy",
+            "passed": True,
+            "detail": deferred,
+            "violations": [],
+            "skipped": True,
+            "deferred": True,
+            "harness_error": False,
+        })
+        checks.append({
+            "name": "ut",
+            "passed": True,
+            "detail": deferred,
+            "violations": [],
+            "skipped": True,
+            "deferred": True,
+            "log_path": "",
+            "venv_python": "",
+            "failed_nodes": [],
+        })
+        ts_print("[pre_ci] mypy/ut: deferred to the final quality gate "
+                 "(MAIN2MAIN_PRE_CI_STATICS=0)")
+    elif vllm_path:
         # mypy + CPU-UT gates, main vllm version (+ release tree for mypy
         # when vllm_release_path is set — the release pass runs inside the
         # mypy worker, keeping the 2-worker pool's peak resources unchanged).

@@ -304,6 +304,54 @@ def test_check_ut_no_release_path_single_batch(tmp_path, monkeypatch):
     assert len(seen) == 1  # main batch only
 
 
+def test_check_ut_reduced_targets_nodes_and_keeps_log(tmp_path, monkeypatch):
+    """The gate's fix round: only the failed node IDs, own transcript."""
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": "1 passed in 0.01s\n", "release": "1 passed in 0.01s\n",
+         "rc": 0})
+    own_log = tmp_path / "ut_gate_reduced.log"
+    result = check_ut(repo, vllm_path=vllm,
+                      node_ids=["tests/ut/test_a.py::test_b"],
+                      log_path=own_log)
+
+    assert result["violations"] == []
+    assert result["reduced"] is True
+    assert result["log_path"] == str(own_log)
+    cmd = seen[0][0]
+    assert "tests/ut/test_a.py::test_b" in cmd
+    # The whole-file target list is replaced, and the -k exclusions stay.
+    assert "tests/ut/test_a.py" not in cmd
+    assert "-k" in cmd
+    assert seen[0][1]["timeout"] == 600        # reduced budget, not 1200
+    log_text = own_log.read_text(encoding="utf-8")
+    assert "run: batch" in log_text and "# pytest cmd" in log_text
+    assert "re-run node/file target(s)" in result["detail"]
+
+
+def test_check_ut_full_batch_keeps_20min_budget(tmp_path, monkeypatch):
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": "1 passed in 0.01s\n", "release": "1 passed in 0.01s\n",
+         "rc": 0})
+    result = check_ut(repo, vllm_path=vllm)
+    assert result["reduced"] is False
+    assert seen[0][1]["timeout"] == 1200
+
+
+def test_check_ut_reduced_nodeless_failure_degrades_to_full(tmp_path,
+                                                            monkeypatch):
+    """A renamed/absent node ID reports no failed nodes -> caller re-runs all."""
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": "no tests ran in 0.01s\n", "main_rc": 5})
+    result = check_ut(repo, vllm_path=vllm,
+                      node_ids=["tests/ut/test_a.py::test_gone"],
+                      log_path=tmp_path / "reduced.log")
+    assert result["violations"]                # reported, not silently green
+    assert result["failed_nodes"] == []        # nothing to narrow the next round
+
+
 def test_check_ut_release_collection_error_parsed(tmp_path, monkeypatch):
     """Nodeless `ERROR <file>.py` (collection error, no ::node) must parse
     into a blocking violation — run 34583706211's invisible final blocker."""
