@@ -763,6 +763,70 @@ def _pip_install(repo_path: Path, extra_env: dict | None = None,
                      repo_path, f"{label_prefix} ({repo_path.name}) [{i+1}/{len(cmds)}]")
 
 
+def _verify_import_health(ascend_path: Path, vllm_path: Path) -> None:
+    """Fail fast when the environment cannot import upstream vllm.
+
+    Version-agnostic: no torch version table to maintain.  The probe asks the
+    interpreter whether it can import ``torch``/``torch_npu`` and upstream
+    ``vllm.utils.torch_utils``.  When a pin bump breaks an import, the pins
+    are recorded as unusable for this run and the pin files are rolled back to
+    HEAD (so the retry starts from a working environment) before failing.
+    """
+    from main2main_flow.scripts.utils.pre_ci_check import (
+        _load_pin_blacklist,
+        _read_pins,
+        _record_pin_blacklist,
+        _torch_import_probe,
+    )
+
+    if os.environ.get("MAIN2MAIN_SKIP_IMPORT_PROBE") == "1":
+        return
+    if not Path(vllm_path).exists():
+        ts_print("[probe] skipped (no vllm tree)")
+        return
+
+    blacklist = _load_pin_blacklist()
+    cur_pins: dict[str, str] = {}
+    for name in ("requirements.txt", "pyproject.toml"):
+        try:
+            cur_pins.update(_read_pins((ascend_path / name).read_text(encoding="utf-8")))
+        except OSError:
+            continue
+
+    blocked = {pkg: v for pkg, v in cur_pins.items()
+               if v in blacklist.get(pkg, [])}
+    if blocked:
+        ts_print(f"[probe] pins already failed this run: {blocked}; "
+                 f"rolling back requirements.txt/pyproject.toml")
+        subprocess.run(["git", "-C", str(ascend_path), "checkout", "--",
+                        "requirements.txt", "pyproject.toml"],
+                       capture_output=True, text=True)
+        if os.environ.get("SKIP_PIP_INSTALL", "false").lower() != "true":
+            _pip_install(ascend_path, requirements="requirements-dev.txt",
+                         verbose=True, skip_editable=True)
+        for name in ("requirements.txt", "pyproject.toml"):
+            try:
+                cur_pins.update(
+                    _read_pins((ascend_path / name).read_text(encoding="utf-8")))
+            except OSError:
+                continue
+
+    probe = _torch_import_probe(vllm_path)
+    if probe["ok"]:
+        ts_print("[probe] import health OK: torch / torch_npu / "
+                 "vllm.utils.torch_utils")
+        return
+
+    ts_print("[probe] import health FAILED on the current environment:",
+             file=sys.stderr)
+    for line in probe["error"].splitlines():
+        ts_print(f"  {line}", file=sys.stderr)
+    _record_pin_blacklist(cur_pins)
+    ts_print(f"[probe] recorded unusable pins for this run: {cur_pins}",
+             file=sys.stderr)
+    sys.exit(1)
+
+
 def setup_env(vllm_path: Path, vllm_commit: str, ascend_path: Path,
               ascend_commit: str, patch_path: Path | None = None,
               vllm_remote: str = DEFAULT_VLLM_REPO,
@@ -792,6 +856,7 @@ def setup_env(vllm_path: Path, vllm_commit: str, ascend_path: Path,
     ts_print(f"\nSetup complete.\n  vLLM: {vllm_path} @ {vllm_commit[:8]}\n"
           f"  vllm-ascend: {ascend_path} @ {ascend_commit[:8]}"
           + (f" + {patch_path.name}" if patch_path else ""))
+    _verify_import_health(ascend_path, vllm_path)
 
 
 # =============================================================================
@@ -874,6 +939,37 @@ def _build_setup_script(vllm_path: Path, vllm_commit: str, ascend_path: Path,
 # =============================================================================
 # test execution helpers
 # =============================================================================
+
+def _collect_only_check(ascend_path: Path, test_files: list[str],
+                        env: dict[str, str]) -> None:
+    """Preflight ``pytest --collect-only`` to surface import errors in seconds.
+
+    A broken import (missing module, circular import, bad fixture) otherwise
+    only shows up after the full suite has burned its per-suite timeout.
+    Collection errors exit 2/3/4; 0 and 5 (no tests collected) are treated as
+    OK so an empty selection does not block execution.
+    """
+    cmd = [sys.executable, "-m", "pytest", "--collect-only", "-q",
+           "-p", "no:cacheprovider", *test_files]
+    ts_print(f"[collect] pytest --collect-only on {len(test_files)} path(s) ...",
+             flush=True)
+    try:
+        proc = subprocess.run(cmd, cwd=ascend_path, capture_output=True,
+                              text=True, env=env, timeout=600)
+    except subprocess.TimeoutExpired:
+        ts_print("[collect] WARNING collect-only timed out; proceeding",
+                 file=sys.stderr)
+        return
+    if proc.returncode in (0, 5):
+        ts_print("[collect] collection OK", flush=True)
+        return
+    tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-40:]
+    ts_print("[collect] collection FAILED — import/collection error:",
+             file=sys.stderr)
+    for line in tail:
+        ts_print(f"  {line}", file=sys.stderr)
+    sys.exit(1)
+
 
 def _run_to_log(command: list[str], cwd: Path, log_path: Path,
                 env: dict[str, str], timeout_s: int | None = None) -> int:
@@ -1770,6 +1866,10 @@ def run_tests(
         # can_commit=True so the CLI entry exits 0 — a scheduling preview
         # is not a failure.
         return {"can_commit": True}
+
+    # ---- step 7.5: collect-only preflight (local only) ----
+    if not remote_host and not skip_setup:
+        _collect_only_check(ascend_path, test_files, env)
 
     # ---- step 8: execute ----
     t0 = time.monotonic()

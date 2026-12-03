@@ -152,6 +152,13 @@ pre-change behavior from memory.
   rejects the PR, and the flow's persistent mypy cache carries that
   false green into later runs (PR #19089). Full procedure:
   `common-pitfalls.md` § "Relocated or removed upstream module".
+- **Dependency pins (`torch`, `torch-npu`, `torchvision`, `torchaudio` in
+  `requirements.txt` / `pyproject.toml`) may only stay unchanged or be set to
+  the version the upstream vLLM tree pins — read its `pyproject.toml`. Never
+  invent a version from a commit title. Any pin change must pass the flow's
+  import probe (`torch`, `torch_npu`, `vllm.utils.torch_utils`); a change that
+  fails it is rolled back and blacklisted for the rest of the run. `torch` and
+  `torch-npu` must share the same major.minor.**
 - **No execution at all in this session.** All checks (format, mypy, UT)
   run flow-side in pre_ci / the push-time gate — the tool guard blocks
   test and lint commands. Never launch models/servers, never require
