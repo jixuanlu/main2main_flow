@@ -18,6 +18,7 @@ from main2main_flow.interface_report.runtime import scan_for_flow
 from main2main_flow.interface_report.handoff import load_report, load_assessment, qa_context, validate_review, warn_handoff
 from main2main_flow.scripts.agent.opencode_adapter import AdaptResult, run_opencode_adapter, run_opencode_review
 from main2main_flow.scripts.utils import ci_config_guard
+from main2main_flow.scripts.utils.baseline_rebase import rebase_baseline
 from main2main_flow.scripts.utils.detect_commits import detect
 from main2main_flow.scripts.utils.plan_steps import emit_plan_summary, run_plan
 from main2main_flow.scripts.utils.pre_ci_check import (compute_base_broken_imports,
@@ -284,6 +285,33 @@ def _gate_e2e_summary() -> str:
     return line
 
 
+def _baseline_rebase_summary(data: dict) -> str:
+    """One-line baseline-rebase status for the PR body / final summary.
+
+    Empty when the run never attempted a rebase (local CLI, fresh mode).
+    """
+    if not data or data.get("mode") in ("skipped", "noop", None, ""):
+        return ""
+    mode = data.get("mode")
+    pin = (data.get("resolved_pin") or "")[:12]
+    conflicts = len(data.get("conflict_files") or [])
+    rounds = data.get("adapter_calls") or 0
+    line = (f"Baseline rebase: **{mode}**, baseline "
+            f"`{(data.get('baseline_sha') or '')[:12]}` → upstream "
+            f"`{(data.get('upstream_sha') or '')[:12]}`")
+    if pin:
+        line += f", pin `{pin}`"
+    if conflicts:
+        line += f", {conflicts} conflicted file(s)"
+    if rounds:
+        line += f", {rounds} adapter round(s)"
+    if data.get("use_fresh"):
+        line += " — continued in fresh mode"
+    if not data.get("ok", True):
+        line += f" — **failed**: {data.get('detail') or 'no detail'}"
+    return line
+
+
 def _resolve_test_timeouts() -> dict[str, int] | None:
     """Per-test timeout overrides from test_policy.json's "timeouts" map.
 
@@ -522,6 +550,11 @@ class Main2MainState(BaseModel):
 
     original_vllm_ref: str = ""
     original_ascend_ref: str = ""
+
+    # Baseline rebase outcome (scripts/utils/baseline_rebase.py), set in
+    # initialize when schedule_main2main.yaml hands over the upstream SHA.
+    # Empty dict = the run did not need (or was not given) a rebase.
+    baseline_rebase: dict = {}
 
     test_errors: list = []
     retry_count: int = 0
@@ -1053,18 +1086,6 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
         vllm_branch = run_git(self.state.vllm_path, "branch", "--show-current").strip()
         self.state.original_vllm_ref = vllm_branch or run_git(self.state.vllm_path, "rev-parse", "HEAD").strip()
-        # PR-level squash baseline.  schedule_main2main.yaml pins
-        # refs/remotes/upstream/main to the upstream SHA this run's branch was
-        # rebased onto — exactly the PR base.  Using the checkout HEAD instead
-        # leaves previous runs' sync commits (accumulated one per run on the
-        # reused main2main_baseline) BELOW the baseline, so the PR grows one
-        # commit per run (PR #13767 had 4).  Fall back to HEAD when
-        # upstream/main is unavailable (local runs) or not an ancestor.
-        ascend_head = run_git(self.state.vllm_ascend_path, "rev-parse", "HEAD").strip()
-        self.state.original_ascend_ref = resolve_squash_baseline(
-            self.state.vllm_ascend_path, ascend_head)
-        ts_print(f"[init] squash baseline: {self.state.original_ascend_ref[:12]} "
-                 f"(HEAD={ascend_head[:12]})")
 
         # Fix pre-commit hook permissions: git doesn't track +x, so gitleaks.sh
         # is not executable after checkout, causing spurious format.sh failures.
@@ -1260,6 +1281,27 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             self.state.vllm_report_path = ""
             ts_print(f"\n[init] vllm-report clone failed (adapter will use grep): {e}")
 
+        # Rebase the accumulated baseline onto main BEFORE computing the
+        # squash baseline.  The workflow used to do this in shell and abort
+        # silently on conflict (run #323: 11-day range, 21 steps, 5h28m);
+        # conflicts now go to the adapter-rebase role and the result is
+        # verified deterministically.  Runs without the env var (local CLI)
+        # are untouched.
+        self._run_baseline_rebase()
+
+        # PR-level squash baseline.  schedule_main2main.yaml pins
+        # refs/remotes/upstream/main to the upstream SHA this run's branch was
+        # rebased onto — exactly the PR base.  Using the checkout HEAD instead
+        # leaves previous runs' sync commits (accumulated one per run on the
+        # reused main2main_baseline) BELOW the baseline, so the PR grows one
+        # commit per run (PR #13767 had 4).  Fall back to HEAD when
+        # upstream/main is unavailable (local runs) or not an ancestor.
+        ascend_head = run_git(self.state.vllm_ascend_path, "rev-parse", "HEAD").strip()
+        self.state.original_ascend_ref = resolve_squash_baseline(
+            self.state.vllm_ascend_path, ascend_head)
+        ts_print(f"[init] squash baseline: {self.state.original_ascend_ref[:12]} "
+                 f"(HEAD={ascend_head[:12]})")
+
         # Prepare a git worktree of vllm at the PINNED RELEASE tag (read
         # from vllm-ascend's .github/vllm-release-tag.commit, e.g.
         # "v0.28.0") so pre_ci/gate can validate BOTH vllm lanes.  CI runs
@@ -1268,6 +1310,39 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # only in the e2e matrix (PR #16296: 7 failed jobs).  Non-fatal:
         # failure degrades to main-only validation.
         self._prepare_release_worktree()
+
+    def _run_baseline_rebase(self) -> None:
+        """Rebase the baseline checkout onto upstream main inside the flow.
+
+        ``schedule_main2main.yaml`` no longer rebases in shell: it checks the
+        baseline out and passes the upstream SHA via
+        ``MAIN2MAIN_BASELINE_REBASE_SHA``.  Conflicts are handed to the
+        ``adapter-rebase`` role and the result is verified deterministically
+        (pins unchanged, ``.github/`` surface unchanged, no markers, valid
+        syntax).  On failure the rebase is aborted and the run either stops
+        (default, ``MAIN2MAIN_BASELINE_STRICT=1``) or continues in fresh mode
+        (``=0``).  The outcome this replaces is the silent one: run #323
+        aborted a conflicting rebase, fell back to main's 2026-11-24 pin and
+        spent 5h28m planning 21 steps over 11 days.
+        """
+        upstream_sha = os.getenv("MAIN2MAIN_BASELINE_REBASE_SHA", "").strip()
+        if not upstream_sha:
+            return
+        ts_print(f"\n[init] baseline rebase onto {upstream_sha[:12]}")
+        result = rebase_baseline(self.state.vllm_ascend_path,
+                                 upstream_sha=upstream_sha)
+        self.state.baseline_rebase = result.to_dict()
+        if not result.ok:
+            raise RuntimeError(
+                f"baseline rebase failed ({result.mode}): "
+                f"{result.detail or 'no detail'}; evidence: "
+                f"{result.artifacts_dir}")
+        if result.use_fresh:
+            ts_print(f"[init] baseline rebase: continuing in FRESH mode "
+                     f"({result.mode}) — {result.detail}")
+        else:
+            ts_print(f"[init] baseline rebase: {result.mode} "
+                     f"(pin {result.resolved_pin[:12] or '-'})")
 
     def _prepare_release_worktree(self) -> None:
         """Worktree of the pinned release tag for dual-lane validation.
@@ -4163,6 +4238,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         gate_e2e_line = _gate_e2e_summary()
         if gate_e2e_line:
             parts.extend(["### Gate e2e", "", gate_e2e_line, ""])
+
+        rebase_line = _baseline_rebase_summary(self.state.baseline_rebase)
+        if rebase_line:
+            parts.extend(["### Baseline rebase", "", rebase_line, ""])
 
         # Maintainability (mainline-continuity) notes: shape findings that
         # survived the per-step rework round and the gate's shape pass.

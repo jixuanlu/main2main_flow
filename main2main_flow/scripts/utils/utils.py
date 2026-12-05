@@ -63,6 +63,21 @@ EACH_STEP_CODE_STRUCTURE_GUIDE_FILE = "code-structure-guide.md"
 FINAL_SUMMARY_FILE = "final_summary.md"
 FINAL_TARGET_PATCH_FILE = "final_target.patch"
 FINAL_CODE_STRUCTURE_GUIDE_FILE = "final_code-structure-guide.md"
+# Baseline rebase evidence (baseline_rebase.py), workspace-scoped.  The
+# accumulated main2main_baseline branch is rebased onto upstream main inside
+# the flow (schedule_main2main.yaml used to abort on conflict and silently
+# fall back to fresh mode — run #323 spent 5h28m on 21 steps for an 11-day
+# range).  One subdirectory per conflict round holds the patches the adapter
+# needs plus its resolution notes.
+BASELINE_REBASE_DIR = "baseline_rebase"
+BASELINE_REBASE_RESULT_FILE = "result.json"
+BASELINE_REBASE_CONFLICT_FILE = "conflict-files.txt"
+BASELINE_REBASE_CONFLICT_PATCH = "conflict.patch"
+BASELINE_REBASE_BASELINE_PATCH = "baseline-side.patch"
+BASELINE_REBASE_UPSTREAM_PATCH = "upstream-side.patch"
+BASELINE_REBASE_UPSTREAM_COMMITS = "upstream-commits.txt"
+BASELINE_REBASE_NOTES_FILE = "rebase_notes.md"
+BASELINE_REBASE_GUARD_FILE = "guard-problems.txt"
 # PR CI closed-loop watcher evidence (pr_ci_monitor.py), workspace-scoped.
 PR_CI_WATCH_DIR = "pr_ci_watch"
 PR_CI_WATCH_RESULT_FILE = "pr_ci_watch_result.json"

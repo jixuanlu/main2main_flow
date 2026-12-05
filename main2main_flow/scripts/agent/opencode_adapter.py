@@ -1,8 +1,9 @@
-"""OpenCode agent runner — three roles via ``opencode run`` subprocesses:
+"""OpenCode agent runner — roles via ``opencode run`` subprocesses:
 
-  adapter       — generates adaptations (adapter.md + adapt-guide)
-  adapter-fix   — fixes failures (SKILL.md fix mode + session context)
-  adapter-qa    — independent critic review (adapter-qa.md + review-lessons checklist)
+  adapter         — generates adaptations (adapter.md + adapt-guide)
+  adapter-fix     — fixes failures (SKILL.md fix mode + session context)
+  adapter-rebase  — resolves the baseline rebase conflicts (agents/rebase)
+  adapter-qa      — independent critic review (adapter-qa.md + review-lessons checklist)
 
 All JSON events streamed to console and logged under step_dir.
 """
@@ -82,6 +83,7 @@ _ERROR_INLINE_HEAD_FRAC = 0.6
 _ROLE_MODEL_ENVS = {
     "adapter": "MAIN2MAIN_MODEL_ADAPT",
     "adapter-fix": "MAIN2MAIN_MODEL_FIX",
+    "adapter-rebase": "MAIN2MAIN_MODEL_REBASE",
 }
 
 
@@ -104,6 +106,8 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
     # description-fill is a read-only analysis role with its own SKILL.md.
     if role == "description-fill":
         agent_dir = "description-fill"
+    elif role == "adapter-rebase":
+        agent_dir = "rebase"
     else:
         agent_dir = "adapter"
     template = (_AGENT_DIR / agent_dir / "SKILL.md").read_text(encoding="utf-8")
@@ -127,6 +131,11 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
         # generation time, not per-step).
         ref_content = "(no reference docs for description-fill role)"
         ctx["vllm_report_context"] = "(vllm-report unavailable, use grep on vllm source)"
+    elif role == "adapter-rebase":
+        # Self-contained: the baseline/upstream patches in the prompt are the
+        # whole input.  Adaptation reference docs are step-oriented and would
+        # only invite unrelated exploration.
+        ref_content = "(self-contained rebase role — no reference docs)"
     else:
         ref_names = ["adaptation-patterns.md",
                      "common-pitfalls.md",
