@@ -99,9 +99,12 @@ class RebaseResult:
 
 def _git(repo: Path, *args: str, timeout: int = 600,
          check: bool = False) -> subprocess.CompletedProcess:
+    # Lenient decode: this helper carries diff text (conflict / side patches)
+    # for evidence and adapter prompts, and a non-UTF-8 byte anywhere in it
+    # must not abort the rebase at startup (the run 47524837508 crash shape).
     return subprocess.run(
         ["git", *args], cwd=str(repo), capture_output=True, text=True,
-        timeout=timeout, check=check,
+        encoding="utf-8", errors="replace", timeout=timeout, check=check,
     )
 
 

@@ -188,10 +188,15 @@ def _tracked_diff(repo: Path) -> str:
     is "did a hook rewrite a tracked file the adapter edited", and
     ``git diff HEAD`` is the same basis the flow hashes (minus the untracked
     halves, which no auto-fix hook touches).
+
+    Decoded leniently on purpose: this runs on every attempt, and a non-UTF-8
+    blob in the tree must not raise ``UnicodeDecodeError`` here (the shape
+    that killed run 47524837508's gate).
     """
     r = subprocess.run(["git", "diff", "HEAD"], cwd=str(repo),
-                       capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else ""
+                       capture_output=True)
+    return (r.stdout.decode("utf-8", "replace")
+            if r.returncode == 0 else "")
 
 
 def _split_diff_by_file(patch: str) -> dict[str, str]:
@@ -377,8 +382,7 @@ def _check_format(repo: Path, artifact_dir: Path | None = None) -> dict:
         ts_print(f"[pre_ci] === format.sh output end (exit={rr.returncode}) ===")
         diff_after = subprocess.run(
             ["git", "diff", "--stat"], cwd=str(repo), capture_output=True,
-            text=True,
-        ).stdout.strip()
+        ).stdout.decode("utf-8", "replace").strip()
         if diff_after:
             ts_print(f"[pre_ci] format.sh modified files in working tree:\n{diff_after}")
         return rr.returncode, out, diff_after
@@ -453,8 +457,8 @@ def _changed_test_py_files(repo: Path) -> list[str]:
     diff = subprocess.run(
         ["git", "diff", base, "--name-only", "--diff-filter=d", "--",
          "tests/", "examples/"],
-        cwd=str(repo), capture_output=True, text=True)
-    candidates = [f for f in diff.stdout.splitlines()
+        cwd=str(repo), capture_output=True)
+    candidates = [f for f in diff.stdout.decode("utf-8", "replace").splitlines()
                   if f.endswith(".py") and f.startswith(("tests/", "examples/"))]
     present = [f for f in candidates if (repo / f).is_file()]
     dropped = len(candidates) - len(present)

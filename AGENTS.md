@@ -25,7 +25,7 @@ Both repos must be real git checkouts (or HTTPS URLs that will be cloned into `w
   - `description-fill/SKILL.md` — read-only analysis for PR-description file attribution
 - `main2main_flow/scripts/agent/opencode_adapter.py` — spawns `opencode run --format json --dangerously-skip-permissions`, streams JSONL, 30 min total / 5 min stale timeouts, supports `--session` for persistent sessions. Two API-rejection rules (run 47376794639: the run-long session hit 1,048,568 tokens, 24 identical HTTP 400s across the gate's 5 fix rounds, zero edits, no PR): a `context_limit` 400 drops the session and retries **once** with the base prompt (`_MAX_SESSION_RESETS = 1`), any other non-retryable 4xx stops immediately, and both set `AdaptResult.fatal_reason` ("the adapter never ran") which callers must never read as a no-op. Inlined `error_logs` are head/tail capped at `_ERROR_INLINE_TOTAL_LIMIT` (60k chars) while the files on disk stay complete for `submit_gate_lesson`.
 - `main2main_flow/scripts/utils/` — deterministic helpers and shared utilities:
-  - `utils.py` — filename constants, git helpers, `ts_print`
+  - `utils.py` — filename constants, git helpers (`run_git` decodes leniently — a non-UTF-8 `git diff` must never raise; `run_git_bytes` is the byte-exact variant used for patches and tree shas), artifact quarantine (`quarantine_untracked`), `ts_print`
   - `ci_config_guard.py` — CI-config write guard (run 35513059821: the adapter "fixed" failing UT by editing a nightly workflow yaml; GitHub rejected the push 6/6 on PAT workflow scope). Whitelist policy (2026-09-21): under `.github/` only `vllm-main-verified.commit` and `vllm-release-tag.commit` may change — everything else (workflows, composite actions, CODEOWNERS, templates) is guarded, deliberately broader than GitHub's own workflow-scope check. Three mechanical layers: brackets every opencode adapter session with a snapshot/restore so a CI-config cheat can't be verified green, strips the dir at both squash chokepoints, and the push preflight aborts loudly on a committed one
   - `detect_commits.py`, `plan_steps.py` — commit detection and planning (impact routing via vllm-report MCP `get_commit_impact_batch`)
   - `commit_ref.py` — replace the pinned verified-commit SHA across tracked vllm-ascend files
@@ -232,10 +232,26 @@ only they remain, the triage verdict decides).  Each fix round re-checks
 the gate statics when the tree changed.  Unlike the old post-gate phase
 this runs INSIDE the gate: exhausting the budgets on an own-diff failing
 set FAILS the gate — upstream CI verifies the inherited risk, not a
-proven own regression.  Fixes stay uncommitted (uniform with every other
+proven own regression.  One opt-in exception: `MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N`
+(default `0` = the strict rule above) accepts up to N still-red suites —
+the verdict becomes `tolerated`, the suites land in `gate_e2e_result.json`
+and the PR body's "Gate e2e" line, and the PR ships with upstream CI as
+the verifier.  Statics failures, own-diff collection errors (broken
+imports) and harness crashes are never tolerated, at any N.  Fixes stay
+uncommitted (uniform with every other
 gate fix); the gate's success path regenerates `gate_final_patch` from
 the working tree.  Evidence: `quality_gate/gate_e2e_result.json` + a
 "Gate e2e" section in `final_summary.md`/the PR body.
+Every e2e round is bracketed by a `git status -uall` snapshot: untracked
+files that appeared WHILE the tests ran (engine crash dumps, compile
+output) are unstaged and appended to `.git/info/exclude` — never deleted,
+never named in `GENERATED_ARTIFACT_DIRS` — with the list in
+`artifact-quarantine.md`.  This is what keeps a ~1.9 MB non-UTF-8 dump out
+of `git diff HEAD` (run 47524837508: the gate died one second after the
+adapter's fix returned, discarding 4/4 adapted steps).  A flow-side crash
+inside `_run_gate_e2e` now also writes `gate_e2e_crash.md` (traceback +
+`git status -uall` + `git diff --numstat`) instead of only `str(exc)` in
+the result json.
 `MAIN2MAIN_EXTENDED_E2E=0` escapes to the LEGACY 23-case regression e2e
 (`_run_e2e_test_for_final_gate`: same-tree flake retry + revert on
 determinism).  The wide e2e is memoized by tree sha (a green or
@@ -348,6 +364,7 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_PR_WATCH_BASELINE` | `0` skips the `main2main_baseline` write-back after an accepted fix (default: `1`). |
 | `MAIN2MAIN_PR_WATCH_COMMENT` | `0` skips the PR comment on exhausted/timeout/inherited (default: `1`). |
 | `MAIN2MAIN_EXTENDED_E2E` | `0` reverts the gate's main e2e to the legacy 23-case regression set (default: `1` runs the wide 32-case set with triage). |
+| `MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES` | Up to N still-red gate-e2e suites are accepted (`tolerated`, recorded in the PR body) instead of blocking the PR (default: `0` — the 2026-10-15 "red e2e does not ship" rule). Never tolerates statics failures, own-diff collection errors or harness crashes. |
 | `MAIN2MAIN_EXTENDED_MODE` | `fixed` (default) runs the curated `test_policy.json` `extended_e2e` set (~19min); `full` resolves the whole label minus subtraction (hours). |
 | `MAIN2MAIN_EXTENDED_FIX_ROUNDS` | Adapter-fix rounds for extended e2e failures after the first round (default: `3`). |
 | `MAIN2MAIN_EXTENDED_MAX_MIN` | Extended e2e wall-clock backstop in minutes, `0` = off (default: `360`). |

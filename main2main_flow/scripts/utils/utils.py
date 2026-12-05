@@ -84,6 +84,13 @@ PR_CI_WATCH_RESULT_FILE = "pr_ci_watch_result.json"
 # Gate main e2e evidence (flow._run_gate_e2e), written into quality_gate/.
 GATE_E2E_RESULT_FILE = "gate_e2e_result.json"
 GATE_E2E_INHERITED_FILE = "gate_e2e_inherited.json"
+# Untracked paths that appeared WHILE an e2e run was executing (test output,
+# engine crash dumps) — quarantined instead of entering the adaptation diff.
+TEST_ARTIFACT_QUARANTINE_FILE = "artifact-quarantine.md"
+# Flow-side crash evidence (traceback + git status) when _run_gate_e2e itself
+# raises; the run json alone only carries str(exc), which made the
+# 2026-12-05 failure diagnosable only by file timestamps.
+GATE_E2E_CRASH_FILE = "gate_e2e_crash.md"
 # Run-wide verdict, written by flow.generate_final_post and read by both the
 # workflow's final-status step and run_summary's job-page section.
 FINAL_STATUS_FILE = "final_status.json"
@@ -108,18 +115,39 @@ PRE_CI_FORMAT_AFTER_PATCH_FILE = "format-after.patch"
 PRE_CI_FORMAT_AUTOFIX_FILE = "format-autofix.md"
 PRE_CI_TREE_EVENTS_FILE = "tree-events.md"
 
-def run_git(repo: Path | str, *args: str) -> str:
+def run_git_bytes(repo: Path | str, *args: str) -> bytes:
+    """Run git and return raw stdout bytes (raises only on non-zero exit).
+
+    Use this for anything that must stay byte-exact: patch files that a later
+    ``git apply`` consumes, and tree-diff shas.  Decoding git output as strict
+    UTF-8 is unsafe — a single non-UTF-8 byte anywhere in a 2 MB diff raises
+    ``UnicodeDecodeError`` (run 47524837508: 4/4 steps adapted, the adapter's
+    gate fix applied, then ``'utf-8' codec can't decode byte 0x8b in position
+    1898450`` killed the whole gate one second later -> no PR).
+    """
     result = subprocess.run(
         ["git", *args],
         cwd=str(repo),
         capture_output=True,
-        text=True,
     )
     if result.returncode != 0:
         cmd = " ".join(args)
-        ts_print(f"[git] FAILED: git {cmd}\n{result.stderr.strip()}", flush=True)
+        stderr = result.stderr.decode("utf-8", "replace")
+        ts_print(f"[git] FAILED: git {cmd}\n{stderr.strip()}", flush=True)
         result.check_returncode()
     return result.stdout
+
+
+def run_git(repo: Path | str, *args: str) -> str:
+    """Run git and return stdout decoded LENIENTLY (never raises on bytes).
+
+    Git output is arbitrary bytes: a diff of a non-UTF-8 file, a binary blob
+    listed by ``git status``, a patch captured from the working tree.  Strict
+    UTF-8 decoding turned that into a run-killing ``UnicodeDecodeError`` (see
+    ``run_git_bytes``).  Replacement characters are fine for every text
+    consumer here; byte-exact consumers use ``run_git_bytes``.
+    """
+    return run_git_bytes(repo, *args).decode("utf-8", "replace")
 
 
 def is_git_url(path: str) -> bool:
@@ -211,7 +239,12 @@ def _run_streaming(cmd: list[str], *, cwd: str, env: dict[str, str],
     reports the timeout instead of hanging with it.
     """
     proc = subprocess.Popen(
-        cmd, cwd=cwd, env=env, text=True, bufsize=1,
+        # text mode with an EXPLICIT lenient decode: the default locale codec
+        # (gbk on a Chinese Windows, ascii under LANG=C) raises
+        # UnicodeDecodeError on a single non-UTF-8 byte and kills the reader
+        # thread, silently truncating the log.  Same rule as run_git.
+        cmd, cwd=cwd, env=env, text=True, encoding="utf-8", errors="replace",
+        bufsize=1,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True,
     )
@@ -403,3 +436,70 @@ def exclude_generated_artifacts(repo: Path) -> int:
         subprocess.run(["git", "reset", "-q", "--", *staged],
                        cwd=str(repo), capture_output=True, text=True)
     return len(staged)
+
+
+def untracked_paths(repo: Path) -> set[str]:
+    """Untracked, non-ignored repo-relative paths (no quoting).
+
+    ``-z`` skips git's octal quoting of non-ASCII or spaced paths, so every
+    entry is directly usable as a pathspec and as an exclude entry.
+    """
+    r = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "-uall"],
+        cwd=str(repo), capture_output=True,
+    )
+    if r.returncode != 0:
+        return set()
+    paths: set[str] = set()
+    for entry in r.stdout.decode("utf-8", "replace").split("\0"):
+        if entry.startswith("?? "):
+            paths.add(entry[3:])
+    return paths
+
+
+def _gitignore_literal(path: str) -> str:
+    """Turn a repo-relative path into a literal (glob-free) ignore pattern."""
+    escaped = "".join(("\\" + ch) if ch in "\\*?[" else ch for ch in path)
+    # Root-anchored; trailing spaces need a backslash or gitignore trims them.
+    return "/" + escaped.replace(" ", "\\ ")
+
+
+def quarantine_untracked(repo: Path, before: set[str]) -> list[str]:
+    """Isolate untracked files that appeared WHILE tests were running.
+
+    Tests execute with ``cwd`` = the repo root (``run_tests._run_to_log``), so
+    anything they drop — engine crash dumps, torch.compile output, profiler
+    traces — lands in the working tree.  ``git add -N .`` then pulls that
+    file's CONTENT into ``git diff HEAD``: run 47524837508 got a ~1.9 MB
+    non-UTF-8 diff this way, crashed the gate on a strict UTF-8 decode, and
+    threw away 4/4 adapted steps; earlier runs (31563761175, 38705391440) got
+    format/UT failures on their own artifacts.
+
+    ``GENERATED_ARTIFACT_DIRS`` needs a prior failure to name the directory.
+    This brackets the test run instead, so the artifact never has to be named:
+    only paths that were NOT untracked before the run are touched, which keeps
+    an adapter's brand-new source file (written before the tests start) out of
+    scope.  Nothing is deleted — the paths are unstaged (a lingering ``-N``
+    intent-to-add) and appended to ``.git/info/exclude`` (local-only, so no
+    repo file and no PR diff is polluted).
+
+    Returns the quarantined repo-relative paths, sorted.
+    """
+    new = sorted(untracked_paths(repo) - set(before))
+    if not new:
+        return []
+    subprocess.run(["git", "reset", "-q", "--", *new],
+                   cwd=str(repo), capture_output=True)
+    exclude_file = Path(repo) / ".git" / "info" / "exclude"
+    try:
+        content = (exclude_file.read_text(encoding="utf-8")
+                   if exclude_file.exists() else "")
+        added = [p for p in map(_gitignore_literal, new) if p not in content]
+        if added:
+            exclude_file.parent.mkdir(parents=True, exist_ok=True)
+            exclude_file.write_text(
+                content.rstrip() + "\n" + "\n".join(added) + "\n",
+                encoding="utf-8")
+    except OSError:
+        pass
+    return new

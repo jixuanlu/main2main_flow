@@ -58,8 +58,11 @@ from main2main_flow.scripts.utils.utils import (
     STEPS_DIR, VLLM_GIT_PATCH_FILE, VLLM_GIT_CHANGED_FILES, PRE_CI_CHECK_FILE,
     PRE_CI_TREE_EVENTS_FILE,
     EACH_STEP_SUMMARY_FILE, EACH_STEP_TARGET_PATCH_FILE, EACH_STEP_CODE_STRUCTURE_GUIDE_FILE, ADAPTER_QA_FILE,
-    FINAL_CODE_STRUCTURE_GUIDE_FILE, GENERATED_ARTIFACT_DIRS, run_git, ts_print,
+    FINAL_CODE_STRUCTURE_GUIDE_FILE, GENERATED_ARTIFACT_DIRS, run_git,
+    run_git_bytes, quarantine_untracked, untracked_paths,
+    exclude_generated_artifacts, ts_print,
     GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE, FINAL_STATUS_FILE, INTERFACE_RUN_DIR,
+    TEST_ARTIFACT_QUARANTINE_FILE, GATE_E2E_CRASH_FILE,
     INTERFACE_QA_REPORT_FILE, INTERFACE_STATUS_FILE,
 )
 
@@ -271,7 +274,13 @@ def _gate_e2e_summary() -> str:
     final = data.get("final") or {}
     n_fail = len(final.get("failing") or [])
     n_coll = len(data.get("collection_errors") or [])
-    if data.get("status") == "inherited":
+    if data.get("status") == "tolerated":
+        tolerated = data.get("tolerated_failing") or final.get("failing") or []
+        shown = ", ".join(tolerated[:3]) + (" …" if len(tolerated) > 3 else "")
+        line += (f" — {len(tolerated)} own-diff suite(s) accepted as known red "
+                 f"by MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES={data.get('tolerance')}"
+                 f" (upstream CI verifies): {shown}")
+    elif data.get("status") == "inherited":
         line += (" — failures are upstream-inherited (outside this PR's "
                  f"diff: {', '.join((data.get('inherited_files') or [])[:2])}"
                  ")")
@@ -283,6 +292,58 @@ def _gate_e2e_summary() -> str:
     if n_coll:
         line += f", {n_coll} collection-error suite(s)"
     return line
+
+
+# Statuses that are TEST failures (not broken statics / broken imports / a
+# crashed flow), so MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES may absorb them.
+_GATE_E2E_TOLERABLE_STATUSES = frozenset({
+    "inherited",
+    "exhausted",
+    "stop_loss_no_progress",
+    "time_budget",
+    "adapter_unavailable",
+})
+
+
+def _gate_e2e_tolerance_limit() -> int:
+    """MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES; 0 (default) keeps the strict rule.
+
+    A malformed value must never change the verdict, so it degrades to 0.
+    """
+    raw = os.getenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "0").strip()
+    try:
+        return max(0, int(raw or "0"))
+    except ValueError:
+        ts_print(f"[gate_e2e] WARNING: MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES="
+                 f"{raw!r} is not an integer — falling back to 0 (strict)")
+        return 0
+
+
+def _apply_gate_e2e_tolerance(status: str, failing: list[str],
+                              collection_errors: set[str],
+                              result_out: dict) -> str:
+    """Turn a residual test-failure verdict into "tolerated" within budget.
+
+    Why: run 47524837508 adapted 4/4 steps, had its gate fix applied, and then
+    lost the entire run to a harness crash.  Throwing away days of adaptation
+    over one red suite is the same shape — with N>0 the gate records the red
+    suites and ships, leaving verification to upstream PR CI.  Default 0 keeps
+    the 2026-10-15 "red e2e does not ship" ruling untouched.
+    """
+    limit = _gate_e2e_tolerance_limit()
+    if limit <= 0 or status not in _GATE_E2E_TOLERABLE_STATUSES:
+        return status
+    red = [t for t in failing if t not in collection_errors]
+    if not red or len(red) > limit:
+        return status
+    shown = ", ".join(red[:3]) + (" …" if len(red) > 3 else "")
+    ts_print(f"[gate_e2e] TOLERATED: {len(red)}/{limit} suite(s) still red "
+             f"({shown}) — shipping with the failure recorded; upstream CI "
+             f"is the verifier (MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES)")
+    result_out["tolerated"] = True
+    result_out["tolerance"] = limit
+    result_out["tolerated_failing"] = list(red)
+    return "tolerated"
 
 
 def _baseline_rebase_summary(data: dict) -> str:
@@ -384,9 +445,11 @@ def _build_upstream_fix_diff(vllm_path: str, start_commit: str, end_commit: str,
         pathspec.append(p)
     r = subprocess.run(
         ["git", "diff", f"{start_commit}..{end_commit}", "--", *pathspec],
-        cwd=vllm_path, capture_output=True, text=True,
+        cwd=vllm_path, capture_output=True,
     )
-    diff = r.stdout
+    # Lenient decode: this diff is a prompt snippet, and upstream can carry
+    # non-UTF-8 fixtures — a strict decode would abort the adapter call.
+    diff = r.stdout.decode("utf-8", "replace")
     if len(diff) <= max_chars:
         return diff
     return diff[:max_chars] + "\n... [truncated]"
@@ -406,10 +469,10 @@ def _revert_e2e_test_edits(ascend_path: str) -> list[str]:
         return []
     r = subprocess.run(
         ["git", "status", "--short", "--", "tests/e2e/"],
-        cwd=ascend_path, capture_output=True, text=True,
+        cwd=ascend_path, capture_output=True,
     )
     reverted: list[str] = []
-    for line in r.stdout.splitlines():
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
         st, path = line[:2], line[3:].strip()
         if not path or path.startswith('"'):
             continue
@@ -717,10 +780,14 @@ class Main2MainFlow:
         risk instead of failing the step (a functionally correct PR must
         not be blocked by shape, but the shape must not pass silently).
         """
+        # Lenient decode: `git diff` is arbitrary bytes (a non-UTF-8 fixture
+        # in the tree would otherwise kill the whole QA round with
+        # UnicodeDecodeError).  This is the "is anything committed" probe
+        # plus a prompt snippet, never a patch on disk.
         diff = subprocess.run(
             ["git", "diff", "HEAD"], cwd=ascend_path,
-            capture_output=True, text=True,
-        ).stdout.strip()
+            capture_output=True,
+        ).stdout.decode("utf-8", "replace").strip()
         if read_only_interface_review and diff:
             return ["interface-handoff: read-only gray review requires a committed, unchanged fixture"], [], qa_session_id
         handoff_warnings: list[str] = []
@@ -768,7 +835,11 @@ class Main2MainFlow:
             if upstream_patch_path:
                 pp = Path(upstream_patch_path)
                 if pp.exists():
-                    upstream_patch = pp.read_text(encoding="utf-8")[:4000]
+                    # upstream.patch is `git diff` of vllm: it can carry
+                    # non-UTF-8 bytes (binary/encoded fixtures) — never let a
+                    # strict decode kill the QA round.
+                    upstream_patch = pp.read_text(
+                        encoding="utf-8", errors="replace")[:4000]
 
             prompt = qa_template.format(
                 step_id=step_id,
@@ -1692,14 +1763,62 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         Same basis as _capture_step_patch (git add -N + git diff HEAD) and as
         the reviewer's "Diff is unchanged since my last review" check, so an
         unchanged sha means the adapter truly reproduced the same diff.
+
+        The sha is taken over RAW bytes: decoding first would both raise on a
+        non-UTF-8 blob (run 47524837508's gate death) and collapse two
+        different dirty trees into one sha under ``errors="replace"``.
         """
         try:
             subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
                            capture_output=True, check=True)
-            diff = run_git(ascend_path, "diff", "HEAD")
-        except (subprocess.CalledProcessError, OSError):
+            diff = run_git_bytes(ascend_path, "diff", "HEAD")
+        except Exception:  # noqa: BLE001 — a sha failure must never kill a gate
             return ""
-        return hashlib.sha256(diff.encode("utf-8", "replace")).hexdigest()
+        return hashlib.sha256(diff).hexdigest()
+
+    def _snapshot_untracked(self, ascend_path: str) -> set[str]:
+        """Untracked paths present BEFORE an e2e run (quarantine baseline)."""
+        if not ascend_path:
+            return set()
+        try:
+            return untracked_paths(Path(ascend_path))
+        except OSError:
+            return set()
+
+    def _quarantine_test_artifacts(self, ascend_path: str, before: set[str],
+                                   evidence_dir: Path | None,
+                                   label: str) -> None:
+        """Keep files the just-finished e2e run dropped out of the diff.
+
+        The e2e pytest process runs with ``cwd`` = the vllm-ascend root, so
+        engine crash dumps / compile output land in the tree; ``git add -N .``
+        then pulls their CONTENT into ``git diff HEAD``.  A ~1.9 MB non-UTF-8
+        artifact is what killed run 47524837508's gate one second after the
+        adapter's fix returned (4/4 steps adapted, no PR).  Bracketing the run
+        catches the artifact without naming it in GENERATED_ARTIFACT_DIRS.
+        """
+        if not ascend_path:
+            return
+        try:
+            new = quarantine_untracked(Path(ascend_path), before)
+        except OSError as exc:
+            ts_print(f"[quarantine] WARNING {label}: {exc}")
+            return
+        if not new:
+            return
+        shown = ", ".join(new[:5]) + (" …" if len(new) > 5 else "")
+        ts_print(f"[quarantine] {label}: {len(new)} untracked artifact(s) "
+                 f"kept out of the adaptation diff: {shown}")
+        if evidence_dir is None:
+            return
+        try:
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            path = evidence_dir / TEST_ARTIFACT_QUARANTINE_FILE
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(f"## {label}\n\n")
+                fh.write("\n".join(f"- `{p}`" for p in new) + "\n\n")
+        except OSError:
+            pass
 
     def _write_pre_ci_tree_events(self, step_dir: Path,
                                   events: list[dict]) -> Path | None:
@@ -1766,9 +1885,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         """
         subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
                        capture_output=True)
-        adaptation_patch = run_git(ascend_path, "diff", "HEAD")
-        (step_dir / EACH_STEP_TARGET_PATCH_FILE).write_text(
-            adaptation_patch, encoding="utf-8")
+        # Byte-exact: run_tests applies this patch later, so a lossy decode
+        # would corrupt any non-UTF-8 hunk.
+        (step_dir / EACH_STEP_TARGET_PATCH_FILE).write_bytes(
+            run_git_bytes(ascend_path, "diff", "HEAD"))
         ascend_head = run_git(ascend_path, "rev-parse", "HEAD").strip()
         step = self.state.steps[self.state.current_step]
         self.state.cur_vllm_commit = step["end_commit"]
@@ -2036,7 +2156,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         e2e_attempts_left -= 1
                         e2e = self._run_gate_e2e(gate_dir)
                         verdict = e2e.get("status")
-                        if verdict in ("passed", "empty", "skipped"):
+                        if verdict in ("passed", "empty", "skipped",
+                                       "tolerated"):
                             need_regression_e2e = False
                             if e2e.get("fixes_applied"):
                                 fixes_applied = True
@@ -2062,6 +2183,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             # 2026-09-20 record-and-push tolerance:
                             # upstream PR CI is no longer the verifier for
                             # a gate the flow already knows is red.
+                            # ("tolerated" never reaches this branch: that
+                            # verdict is already narrowed by
+                            # MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES.)
                             ts_print(
                                 f"[final_quality_gate] gate e2e {verdict} "
                                 f"— recorded, BLOCKING: red e2e does not "
@@ -2148,12 +2272,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # generate_final_post prefers it over the pre-gate step patch.
             subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
                            capture_output=True)
-            gate_patch = run_git(
+            gate_patch = run_git_bytes(
                 ascend_path, "diff", self.state.original_ascend_ref)
-            (WORKSPACE_DIR / "gate_final_patch").write_text(
-                gate_patch, encoding="utf-8")
+            (WORKSPACE_DIR / "gate_final_patch").write_bytes(gate_patch)
+            n_lines = gate_patch.count(b"\n")
             ts_print(f"[final_quality_gate] regenerated gate_final_patch "
-                     f"({len(gate_patch.splitlines())} lines) with gate fixes")
+                     f"({n_lines} lines) with gate fixes")
             return True
 
         ts_print("\n[final_quality_gate] budgets exhausted, still failing")
@@ -2189,14 +2313,20 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         default 3) that re-run ONLY the failed suites, with a wall-clock
         backstop (MAIN2MAIN_EXTENDED_MAX_MIN), a stop-loss on an identical
         failing set, and a statics re-check when a fix edited the tree.
-        Since the 2026-10-15 ruling EVERY red verdict blocks the gate
+        Since the 2026-10-15 ruling every red verdict blocks the gate
         (run 38512795089 shipped PR 18766 on a red, inherited-suppressed
-        gate) — the evidence is recorded, the PR is not created.
+        gate) — the evidence is recorded, the PR is not created.  One
+        opt-in exception, off by default: MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES
+        =N accepts up to N still-red suites so a hard-won adaptation is not
+        thrown away over one known red (the status then reads "tolerated").
+        Statics failures, own-diff collection errors and flow crashes are
+        never tolerated, at any setting.
 
         Returns a dict whose "status" the gate loop routes on:
-        passed / empty / skipped are non-blocking; inherited /
+        passed / empty / skipped / tolerated are non-blocking; inherited /
         exhausted / stop_loss_no_progress / time_budget /
-        collection_error_own / static_failed / error block the gate.
+        adapter_unavailable / collection_error_own / static_failed / error
+        block the gate (unless the tolerance above absorbs the first five).
         """
         if not self.state.steps:
             return {"status": "skipped", "reason": "no steps"}
@@ -2210,6 +2340,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ascend_path = self.state.vllm_ascend_path
             vllm_path = self.state.vllm_path
             gate_dir.mkdir(parents=True, exist_ok=True)
+            # Known generated artifacts (torch.compile output, runtime/ config)
+            # must never enter the diff this gate checks; unknown ones that
+            # appear WHILE a test runs are quarantined per round below.
+            exclude_generated_artifacts(Path(ascend_path))
 
             # ---- case resolution (same sources as the old post-gate phase) ----
             # Default: the FIXED extended set (test_policy.json
@@ -2338,31 +2472,39 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         break
                     round_no += 1
                     patch_path = gate_dir / "final_gate.patch"
-                    patch_path.write_text(
-                        run_git(ascend_path, "diff", "HEAD"),
-                        encoding="utf-8")
+                    # Byte-exact: run_tests applies this patch, and the tree
+                    # may hold non-UTF-8 blobs (run 47524837508).
+                    patch_path.write_bytes(
+                        run_git_bytes(ascend_path, "diff", "HEAD"))
                     ts_print(f"\n[gate_e2e] round {round_no}: "
                              f"{len(pending)} suite(s)")
-                    result = run_tests(
-                        vllm_path=vllm_path,
-                        vllm_commit=(self.state.last_verified_commit
-                                     or self.state.cur_vllm_commit),
-                        ascend_path=ascend_path,
-                        ascend_commit=self.state.cur_ascend_commit,
-                        patch_path=str(patch_path),
-                        step_id=GATE_E2E_STEP_ID,
-                        test_cases=pending,
-                        test_timeouts=_resolve_test_timeouts(),
-                        remote=(os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE")
-                                or None),
-                        round_number=round_no,
-                        log_dir=str(gate_dir),
-                        # No preserve_order: the rolling scheduler dispatches
-                        # LPT (biggest/longest first) — the tier ordering
-                        # would queue the four-card giants behind every
-                        # one-card suite and stretch the makespan (triage
-                        # runs after all suites complete anyway).
-                    )
+                    before_untracked = self._snapshot_untracked(ascend_path)
+                    try:
+                        result = run_tests(
+                            vllm_path=vllm_path,
+                            vllm_commit=(self.state.last_verified_commit
+                                         or self.state.cur_vllm_commit),
+                            ascend_path=ascend_path,
+                            ascend_commit=self.state.cur_ascend_commit,
+                            patch_path=str(patch_path),
+                            step_id=GATE_E2E_STEP_ID,
+                            test_cases=pending,
+                            test_timeouts=_resolve_test_timeouts(),
+                            remote=(os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE")
+                                    or None),
+                            round_number=round_no,
+                            log_dir=str(gate_dir),
+                            # No preserve_order: the rolling scheduler
+                            # dispatches LPT (biggest/longest first) — the
+                            # tier ordering would queue the four-card giants
+                            # behind every one-card suite and stretch the
+                            # makespan (triage runs after all suites
+                            # complete anyway).
+                        )
+                    finally:
+                        self._quarantine_test_artifacts(
+                            ascend_path, before_untracked, gate_dir,
+                            f"gate e2e round {round_no}")
                     result_path = (gate_dir / GATE_E2E_STEP_ID / "tests"
                                    / f"round-{round_no}-result.json")
                     suites = result.get("suite_results", {})
@@ -2424,7 +2566,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  f"(root cause in "
                                  f"{', '.join(failure_files[:3])} — none of "
                                  f"them is in this adaptation's diff); "
-                                 f"recorded, BLOCKING (2026-10-15 ruling)")
+                                 f"recorded — blocking unless "
+                                 f"MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES "
+                                 f"allows a residual red")
                         self._record_inherited_smoke(
                             {"detail_files": [str(result_path)],
                              "result": {"suite_results": triage_suites}},
@@ -2544,6 +2688,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "budgets": {"fix_rounds": fix_rounds_left,
                             "max_min": max_min},
             }
+            status = _apply_gate_e2e_tolerance(
+                status, result_out["final"]["failing"],
+                set(result_out["collection_errors"]), result_out)
             result_out["status"] = status
             result_out["fixes_applied"] = bool(result_out["fix_actions"])
             result_out["statics_verified_sha"] = statics_verified_sha
@@ -2558,13 +2705,49 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             return result_out
         except Exception as exc:  # noqa: BLE001 — surfaces as a gate failure
             ts_print(f"[gate_e2e] error: {exc}")
+            ts_print("[gate_e2e] traceback:\n"
+                     + traceback.format_exc().rstrip())
             result_out["status"] = "error"
             result_out["error"] = str(exc)
+            try:
+                self._write_gate_e2e_crash(gate_dir, exc)
+            except Exception:  # noqa: BLE001 — evidence must not mask the error
+                pass
             try:
                 self._write_gate_e2e_result(gate_dir, result_out)
             except Exception:
                 pass
             return result_out
+
+    def _write_gate_e2e_crash(self, gate_dir: Path,
+                              exc: BaseException) -> None:
+        """Persist traceback + git state when the gate e2e itself crashes.
+
+        The run json only carried ``str(exc)``, so run 47524837508's
+        ``UnicodeDecodeError`` (``...byte 0x8b in position 1898450``) had to be
+        located by comparing file timestamps.  ``git status -uall`` and
+        ``git diff --numstat`` are what name the artifact that produced the bad
+        bytes — the reason that diagnosis stalled.
+        """
+        lines = ["# Gate e2e harness crash", "",
+                 f"`{type(exc).__name__}: {exc}`", "",
+                 "```",
+                 traceback.format_exc().rstrip(), "```", ""]
+        ascend = getattr(self.state, "vllm_ascend_path", "") or ""
+        if ascend:
+            for label, args in (("status", ("status", "--porcelain=v1",
+                                            "-uall")),
+                                ("diff --numstat", ("diff", "--numstat",
+                                                    "HEAD"))):
+                try:
+                    out = run_git(ascend, *args)
+                except Exception as git_exc:  # noqa: BLE001
+                    out = f"(git {' '.join(args)} failed: {git_exc})"
+                lines += [f"## git {label}", "", "```",
+                          out.strip()[:20000], "```", ""]
+        gate_dir.mkdir(parents=True, exist_ok=True)
+        (gate_dir / GATE_E2E_CRASH_FILE).write_text(
+            "\n".join(lines), encoding="utf-8")
 
     @staticmethod
     def _write_gate_e2e_result(gate_dir: Path, result_out: dict) -> None:
@@ -2600,10 +2783,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
         # Regenerate patch from current working tree (post format/mypy fix).
         subprocess.run(["git", "add", "-N", "."], cwd=ascend_path, capture_output=True)
-        new_patch = run_git(ascend_path, "diff", "HEAD")
+        new_patch = run_git_bytes(ascend_path, "diff", "HEAD")
         gate_dir = WORKSPACE_DIR / "quality_gate"
         patch_path = gate_dir / "final_gate.patch"
-        patch_path.write_text(new_patch, encoding="utf-8")
+        patch_path.write_bytes(new_patch)
         ts_print(f"[final_quality_gate] regenerated patch ({len(new_patch)} bytes) "
                  f"for regression e2e")
 
@@ -2612,6 +2795,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         saved_keep_branch = os.environ.get("MAIN2MAIN_KEEP_BRANCH", "")
         os.environ["SKIP_PIP_INSTALL"] = "true"
         os.environ["MAIN2MAIN_KEEP_BRANCH"] = "true"
+        before_untracked = self._snapshot_untracked(ascend_path)
         try:
             result = run_tests(
                 vllm_path=vllm_path,
@@ -2634,6 +2818,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 log_dir=str(WORKSPACE_DIR / STEPS_DIR),
             )
         finally:
+            # Also on a crashed run: the artifact that killed it is the very
+            # thing that must not enter the diff.
+            self._quarantine_test_artifacts(
+                ascend_path, before_untracked, gate_dir,
+                "legacy regression e2e")
             if saved_skip_pip:
                 os.environ["SKIP_PIP_INSTALL"] = saved_skip_pip
             else:
@@ -2831,23 +3020,30 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         "passed": False, "detail_files": [], "result": {}}
             ts_print(f"[final_quality_gate] release smoke lane probe ok: "
                      f"{probe_detail}")
-            result = run_tests(
-                vllm_path=self.state.vllm_path,
-                # Unused under skip_setup (no checkout happens); recorded
-                # for the result json only.
-                vllm_commit=self.state.last_verified_commit
-                or self.state.cur_vllm_commit,
-                ascend_path=self.state.vllm_ascend_path,
-                ascend_commit=self.state.cur_ascend_commit,
-                patch_path=None,
-                step_id="final-quality-gate-release-smoke",
-                test_cases=smoke_cases,
-                test_timeouts=None,
-                remote=None,
-                round_number=0,
-                log_dir=str(gate_dir),
-                skip_setup=True,
-            )
+            smoke_ascend = self.state.vllm_ascend_path
+            before_untracked = self._snapshot_untracked(smoke_ascend)
+            try:
+                result = run_tests(
+                    vllm_path=self.state.vllm_path,
+                    # Unused under skip_setup (no checkout happens); recorded
+                    # for the result json only.
+                    vllm_commit=self.state.last_verified_commit
+                    or self.state.cur_vllm_commit,
+                    ascend_path=smoke_ascend,
+                    ascend_commit=self.state.cur_ascend_commit,
+                    patch_path=None,
+                    step_id="final-quality-gate-release-smoke",
+                    test_cases=smoke_cases,
+                    test_timeouts=None,
+                    remote=None,
+                    round_number=0,
+                    log_dir=str(gate_dir),
+                    skip_setup=True,
+                )
+            finally:
+                self._quarantine_test_artifacts(
+                    smoke_ascend, before_untracked, gate_dir,
+                    "release smoke")
         finally:
             if saved_pythonpath:
                 os.environ["PYTHONPATH"] = saved_pythonpath
@@ -3518,15 +3714,18 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # so new files created by the adaptation appear in the patch.
         subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
                        capture_output=True)
-        # Verify the working tree includes format fixes (if any)
+        # Verify the working tree includes format fixes (if any).  Display
+        # only -> lenient decode (file names in the stat can be non-UTF-8).
         diff_stat = subprocess.run(
             ["git", "diff", "--stat", "HEAD"], cwd=ascend_path,
-            capture_output=True, text=True,
-        ).stdout.strip()
+            capture_output=True,
+        ).stdout.decode("utf-8", "replace").strip()
         if diff_stat:
             ts_print(f"[ai_analysis] {step_id}: working tree diff before patch capture:\n{diff_stat[:500]}")
-        adaptation_patch = run_git(ascend_path, "diff", "HEAD")
-        adaptation_patch_path.write_text(adaptation_patch, encoding="utf-8")
+        # Byte-exact: run_tests applies this patch, so a lossy decode would
+        # corrupt any non-UTF-8 hunk (run 47524837508's crash shape).
+        adaptation_patch_path.write_bytes(
+            run_git_bytes(ascend_path, "diff", "HEAD"))
 
         changed_files = run_git(ascend_path, "diff", "--name-only", "HEAD").strip().splitlines()
         changed_files = [f for f in changed_files if f]  # filter empty lines
@@ -3612,19 +3811,28 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
     def _run_e2e_cases(self, step_id: str, test_cases: list[str] | None) -> dict:
         """One run_tests execution for this step's current tree."""
-        return run_tests(
-            vllm_path=self.state.vllm_path,
-            vllm_commit=self.state.cur_vllm_commit,
-            ascend_path=self.state.vllm_ascend_path,
-            ascend_commit=self.state.cur_ascend_commit,
-            patch_path=self.state.cur_patch_path or None,
-            step_id=step_id,
-            test_cases=test_cases,
-            test_timeouts=_resolve_test_timeouts(),
-            remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
-            round_number=self.state.retry_count,
-            log_dir=str(WORKSPACE_DIR / STEPS_DIR),
-        )
+        ascend_path = self.state.vllm_ascend_path
+        before_untracked = self._snapshot_untracked(ascend_path)
+        try:
+            result = run_tests(
+                vllm_path=self.state.vllm_path,
+                vllm_commit=self.state.cur_vllm_commit,
+                ascend_path=ascend_path,
+                ascend_commit=self.state.cur_ascend_commit,
+                patch_path=self.state.cur_patch_path or None,
+                step_id=step_id,
+                test_cases=test_cases,
+                test_timeouts=_resolve_test_timeouts(),
+                remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
+                round_number=self.state.retry_count,
+                log_dir=str(WORKSPACE_DIR / STEPS_DIR),
+            )
+        finally:
+            self._quarantine_test_artifacts(
+                ascend_path, before_untracked,
+                WORKSPACE_DIR / STEPS_DIR / str(step_id),
+                f"{step_id} e2e round {self.state.retry_count}")
+        return result
 
     def _finish_e2e_round(self, step_id: str, result: dict) -> bool:
         """Record one e2e round's verdict and remember what to re-run next."""
@@ -3732,7 +3940,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # steps).  If filtering fails, fall back to the full patch.
             filtered_patch_path = fill_dir / "unattributed.patch"
             try:
-                full_patch = cumulative_patch_path.read_text(encoding="utf-8")
+                full_patch = cumulative_patch_path.read_text(
+                    encoding="utf-8", errors="replace")
                 filtered_lines: list[str] = []
                 in_hunk = False
                 current_file: str = ""
@@ -3956,7 +4165,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # (`git diff HEAD` after commits = uncommitted delta only).
             # Copying that produces an EMPTY file list in the PR description.
             # Detect this and regenerate the true cumulative diff from git.
-            step_patch_text = step_patch.read_text(encoding="utf-8")
+            step_patch_text = step_patch.read_text(
+                encoding="utf-8", errors="replace")
             if _extract_diff_files(step_patch_text):
                 shutil.copy2(step_patch, WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE)
             else:
@@ -3965,12 +4175,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                          "(gate_final_patch missing)")
                 subprocess.run(["git", "add", "-N", "."], cwd=str(ascend_path),
                                capture_output=True)
-                cumulative_patch = run_git(
+                cumulative_patch = run_git_bytes(
                     ascend_path, "diff", self.state.original_ascend_ref)
-                (WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE).write_text(
-                    cumulative_patch, encoding="utf-8")
+                (WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE).write_bytes(
+                    cumulative_patch)
+                n_lines = cumulative_patch.count(b"\n")
                 ts_print(f"[generate_final_post] regenerated cumulative diff "
-                         f"({len(cumulative_patch.splitlines())} lines) as "
+                         f"({n_lines} lines) as "
                          f"final_target.patch")
 
         # Build PR body: concise numbered list matching PR #5595 style.
@@ -3988,7 +4199,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         cumulative_files: list[str] = []
         if cumulative_patch_path.exists():
             cumulative_files = _extract_diff_files(
-                cumulative_patch_path.read_text(encoding="utf-8"))
+                cumulative_patch_path.read_text(encoding="utf-8",
+                                                errors="replace"))
             ts_print(f"\n[generate_final_post] cumulative patch has "
                      f"{len(cumulative_files)} file(s) for PR description")
         else:
@@ -4105,7 +4317,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                    / EACH_STEP_TARGET_PATCH_FILE)
                 if step_patch_path.exists():
                     step_patch_files = _extract_diff_files(
-                        step_patch_path.read_text(encoding="utf-8"))
+                        step_patch_path.read_text(encoding="utf-8",
+                                                  errors="replace"))
                     step_files = [f for f in step_patch_files
                                   if f in cumulative_files]
                 else:

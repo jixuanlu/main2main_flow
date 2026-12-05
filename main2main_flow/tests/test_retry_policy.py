@@ -345,6 +345,7 @@ def _gate_flow(monkeypatch, tmp_path, e2e_results):
 
     monkeypatch.setattr(flow_mod, "run_final_quality_gate", fake_static)
     monkeypatch.setattr(flow_mod, "run_git", lambda *a, **k: "")
+    monkeypatch.setattr(flow_mod, "run_git_bytes", lambda *a, **k: b"")
     calls: list[int] = []
 
     def fake_e2e():

@@ -94,13 +94,19 @@ def test_zero_diff_warning_then_real_fix_reruns_e2e(monkeypatch, tmp_path):
                         lambda: e2e_calls.append(f.state.retry_count)
                         or len(e2e_calls) >= 2)  # 2nd e2e passes
     # Real git must still run: the zero-diff check hashes `git diff HEAD`
-    # through flow_mod.run_git, so only swallow its errors, don't stub it.
+    # through flow_mod.run_git_bytes, so only swallow its errors, don't
+    # stub it.
     def fake_git(repo, *args):
         r = real_run(["git", *args], cwd=str(repo),
                      capture_output=True, text=True)
         return r.stdout
 
+    def fake_git_bytes(repo, *args):
+        r = real_run(["git", *args], cwd=str(repo), capture_output=True)
+        return r.stdout
+
     monkeypatch.setattr(flow_mod, "run_git", fake_git)
+    monkeypatch.setattr(flow_mod, "run_git_bytes", fake_git_bytes)
     monkeypatch.setattr(flow_mod, "submit_step_lesson", lambda *a, **k: None)
     real_run = subprocess.run
 

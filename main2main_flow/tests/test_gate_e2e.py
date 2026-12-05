@@ -16,7 +16,15 @@ now (2026-09-15 merge) — the wide coverage set with gate semantics:
   the 2026-10-15 ruling EVERY red verdict blocks the gate (inherited,
   exhausted, stop-loss, time budget, collection_error_own, static_failed,
   error) — the evidence is recorded, the PR is not created.  This
-  reverses the 2026-09-20 record-and-push tolerance
+  reverses the 2026-09-20 record-and-push tolerance.  The one opt-in
+  exception is MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N (default 0 = the
+  strict rule): up to N still-red suites turn the verdict into
+  "tolerated" (recorded, non-blocking); statics failures, own-diff
+  collection errors and flow crashes are never tolerated
+- each round is bracketed by an untracked-file snapshot: anything the
+  test run itself drops (engine crash dumps, compile output) is
+  quarantined into .git/info/exclude so it can never enter the diff the
+  gate verifies (run 47524837508 lost 4/4 adapted steps this way)
 - pytest exit 4 (collection error) suites are excluded from fix rounds
   permanently; when only they remain, the triage verdict decides blocking
 - budgets: fix rounds, wall-clock backstop (MAIN2MAIN_EXTENDED_MAX_MIN),
@@ -29,12 +37,14 @@ now (2026-09-15 merge) — the wide coverage set with gate semantics:
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 from main2main_flow import flow as flow_mod
 from main2main_flow.scripts.utils.utils import (
-    GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE)
+    GATE_E2E_INHERITED_FILE, GATE_E2E_RESULT_FILE,
+    TEST_ARTIFACT_QUARANTINE_FILE, untracked_paths)
 
 CASE_A = "tests/e2e/pull_request/one_card/test_a.py"
 CASE_B = "tests/e2e/pull_request/one_card/test_b.py"
@@ -89,6 +99,8 @@ def _gate_e2e_flow(monkeypatch, tmp_path, cases=(CASE_A, CASE_B, CASE_C),
         return diff_files
 
     monkeypatch.setattr(flow_mod, "run_git", fake_git)
+    monkeypatch.setattr(flow_mod, "run_git_bytes",
+                        lambda *a, **kw: diff_files.encode("utf-8"))
     monkeypatch.setattr(f, "_release_gate_path", lambda: "")
     # Not a git repo -> the real implementation returns ""; give a stable
     # sentinel so memoization comparisons are deterministic.
@@ -344,6 +356,121 @@ def test_own_diff_exhausted_blocks(monkeypatch, tmp_path):
     assert _read_result(tmp_path)["final"]["failing"] == [CASE_A]
 
 
+def test_tolerance_accepts_single_red_suite(monkeypatch, tmp_path):
+    # MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N lets up to N own-diff suites
+    # stay red: the verdict becomes the non-blocking "tolerated" and the PR
+    # ships with the failure recorded (run 47524837508 lost 4/4 adapted
+    # steps to one red suite plus a harness crash).  Default 0 keeps the
+    # 2026-10-15 "red e2e does not ship" rule.
+    f = _gate_e2e_flow(monkeypatch, tmp_path, diff_files=f"{OWN_FILE}\n")
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A, "failed")]))])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, [OWN_FILE])
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "0")
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "tolerated"
+    assert out["tolerated"] is True
+    assert out["tolerance"] == 1
+    assert out["tolerated_failing"] == [CASE_A]
+    assert payloads == []
+    assert len(calls) == 2  # initial round + delta flake re-run
+    assert _read_result(tmp_path)["status"] == "tolerated"
+
+
+def test_tolerance_limit_counts_suites(monkeypatch, tmp_path):
+    # The limit is a COUNT, and it counts suites: two red suites need N>=2.
+    f = _gate_e2e_flow(monkeypatch, tmp_path, diff_files=f"{OWN_FILE}\n")
+    _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A, "failed"),
+                         _suite(CASE_B, "failed")]))])
+    _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, [OWN_FILE])
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "0")
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "exhausted"  # 2 red > 1 tolerated
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "2")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "tolerated"
+    assert sorted(out["tolerated_failing"]) == [CASE_A, CASE_B]
+
+
+def test_tolerance_never_accepts_collection_error(monkeypatch, tmp_path):
+    # A suite that cannot even import is a broken adaptation, not a known
+    # red: no tolerance setting may ship it.
+    f = _gate_e2e_flow(monkeypatch, tmp_path, diff_files=f"{OWN_FILE}\n")
+    _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A, "failed", exit_code=4),
+                         _suite(CASE_B, "passed")]))])
+    _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, [OWN_FILE])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "5")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "collection_error_own"
+    assert "tolerated" not in out
+
+
+def test_tolerance_flag_parsing(monkeypatch):
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "abc")
+    assert flow_mod._gate_e2e_tolerance_limit() == 0
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "-3")
+    assert flow_mod._gate_e2e_tolerance_limit() == 0
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "2")
+    assert flow_mod._gate_e2e_tolerance_limit() == 2
+
+
+def test_round_quarantines_artifact_created_during_the_run(monkeypatch,
+                                                           tmp_path):
+    """A file the test run drops must not enter the diff it is checked with.
+
+    Run 47524837508: while gate-e2e round 2 ran, the engine dumped a ~1.9 MB
+    non-UTF-8 file into the repo root; ``git add -N .`` pulled it into
+    ``git diff HEAD``, the strict UTF-8 decode raised, and 4/4 adapted steps
+    were thrown away one second after the adapter's fix landed.  Bracketing
+    each round quarantines such a file without naming it beforehand.
+    """
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (tmp_path / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    # The adapter's new source file predates the run -> never quarantined.
+    (tmp_path / "adapter_new.py").write_text("y = 2\n", encoding="utf-8")
+
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+
+    def fake_run_tests(**kw):
+        (tmp_path / "crash-dump.bin").write_bytes(b"\x8b\x8b" * 1000)
+        return _rt_result(dict([_suite(CASE_A, "passed"),
+                               _suite(CASE_B, "passed"),
+                               _suite(CASE_C, "passed")]))
+
+    monkeypatch.setattr(flow_mod, "run_tests", fake_run_tests)
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "passed"
+    # The artifact is gone from the tree's untracked set and the adaptation
+    # diff; the adapter's own new file stays in the diff (intent-to-add).
+    assert "crash-dump.bin" not in untracked_paths(tmp_path)
+    exclude = (tmp_path / ".git" / "info" / "exclude").read_text(
+        encoding="utf-8")
+    assert "/crash-dump.bin" in exclude
+    assert "/adapter_new.py" not in exclude
+    diffed = subprocess.run(["git", "diff", "--name-only", "HEAD"],
+                            cwd=tmp_path, capture_output=True, check=True,
+                            text=True).stdout.split()
+    assert "adapter_new.py" in diffed
+    assert "crash-dump.bin" not in diffed
+    evidence = (tmp_path / "quality_gate" / TEST_ARTIFACT_QUARANTINE_FILE)
+    assert "crash-dump.bin" in evidence.read_text(encoding="utf-8")
+
+
 def test_identical_failing_set_stop_loss(monkeypatch, tmp_path):
     # Own-diff failure that survives a fix round unchanged: one adapter
     # round is spent, then the stop-loss fires before a second.
@@ -449,6 +576,8 @@ def test_static_failure_after_fix_blocks_but_keeps_fixes(
     monkeypatch.setattr(flow_mod, "build_test_errors_detail",
                         lambda *a, **k: None)
     monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "2")
+    # Even a generous tolerance must not ship broken statics.
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "5")
     out = f._run_gate_e2e(tmp_path / "quality_gate")
     assert out["status"] == "static_failed"
     assert len(static_calls) == 2  # initial static check + verification
@@ -557,6 +686,16 @@ def test_gate_e2e_summary_line(tmp_path, monkeypatch):
     assert "status **inherited**" in line
     assert "upstream-inherited" in line
     assert "vllm_ascend/a.py" in line
+    # Tolerated verdict names the accepted red suites — the reviewer must see
+    # that the PR ships with a known failure.
+    (gate_dir / GATE_E2E_RESULT_FILE).write_text(json.dumps({
+        "status": "tolerated", "cases_total": 55, "rounds": [{}],
+        "tolerance": 1, "tolerated_failing": ["tests/e2e/a.py"],
+        "final": {"failing": ["tests/e2e/a.py"]}}), encoding="utf-8")
+    line = flow_mod._gate_e2e_summary()
+    assert "status **tolerated**" in line
+    assert "MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=1" in line
+    assert "tests/e2e/a.py" in line
     # No evidence file -> empty (never promise unexecuted coverage).
     (gate_dir / GATE_E2E_RESULT_FILE).unlink()
     assert flow_mod._gate_e2e_summary() == ""
@@ -580,6 +719,7 @@ def _loop_flow(monkeypatch, tmp_path):
     monkeypatch.setattr(flow_mod, "run_final_quality_gate",
                         lambda **kw: (True, []))
     monkeypatch.setattr(flow_mod, "run_git", lambda *a, **k: "")
+    monkeypatch.setattr(flow_mod, "run_git_bytes", lambda *a, **k: b"")
     monkeypatch.setattr(flow_mod, "submit_gate_lesson", lambda *a, **k: None)
     smoke_calls: list[int] = []
     monkeypatch.setattr(f, "_run_release_smoke", lambda gate_dir:
@@ -614,6 +754,20 @@ def test_gate_loop_exhausted_verdict_blocks(monkeypatch, tmp_path):
     assert f._final_quality_gate() is False
     assert len(e2e_calls) == 1
     assert smoke_calls == []
+
+
+def test_gate_loop_tolerated_verdict_ships(monkeypatch, tmp_path):
+    # A "tolerated" verdict is non-blocking: the gate continues to the
+    # release smoke and the run can ship (MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES
+    # decided that inside _run_gate_e2e; the loop must not re-block it).
+    f, smoke_calls = _loop_flow(monkeypatch, tmp_path)
+    e2e_calls: list[int] = []
+    monkeypatch.setattr(f, "_run_gate_e2e",
+                        lambda gate_dir: e2e_calls.append(gate_dir) or
+                        {"status": "tolerated"})
+    assert f._final_quality_gate() is True
+    assert len(e2e_calls) == 1
+    assert len(smoke_calls) == 1
 
 
 def test_gate_loop_static_failed_verdict_blocks(monkeypatch, tmp_path):

@@ -41,6 +41,7 @@ def _gate_flow(monkeypatch, tmp_path):
     monkeypatch.setattr(flow_mod, "run_final_quality_gate",
                         lambda **kw: (True, []))
     monkeypatch.setattr(flow_mod, "run_git", lambda *a, **k: "")
+    monkeypatch.setattr(flow_mod, "run_git_bytes", lambda *a, **k: b"")
     return f
 
 

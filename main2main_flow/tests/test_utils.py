@@ -132,3 +132,112 @@ def test_run_streaming_timeout_kills_process_group(tmp_path: Path) -> None:
     assert r.returncode == utils_mod.FORMAT_TIMEOUT_RC
     assert "timed out after 0.3s" in r.stderr
     assert elapsed < 10
+
+
+# ---- git output decoding + artifact quarantine (run 47524837508) ----------
+
+def test_run_git_survives_non_utf8_output(monkeypatch) -> None:
+    """`git diff` of a non-UTF-8 blob must not raise UnicodeDecodeError.
+
+    Run 47524837508 adapted 4/4 steps, applied the adapter's gate fix, and
+    then died in ``_working_tree_diff_sha`` with
+    ``'utf-8' codec can't decode byte 0x8b in position 1898450`` -> no PR.
+    """
+
+    def fake_run(cmd, **kwargs):
+        assert kwargs.get("capture_output") is True
+        assert "text" not in kwargs  # bytes only: no implicit decode
+        return subprocess.CompletedProcess(cmd, 0, b"diff\x8b-tail", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = utils_mod.run_git("repo", "diff", "HEAD")
+    assert out.startswith("diff")
+    assert out.endswith("-tail")
+    assert "\ufffd" in out  # decoded leniently, not raised
+
+
+def test_run_git_bytes_is_byte_exact(monkeypatch) -> None:
+    """Patch capture must stay byte-exact: it is `git apply`-ed later."""
+    payload = b"diff --git a/x b/x\n\x8b\xff\n"
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert utils_mod.run_git_bytes("repo", "diff", "HEAD") == payload
+
+
+def test_working_tree_diff_sha_hashes_raw_bytes(monkeypatch, tmp_path) -> None:
+    """Two different non-UTF-8 diffs must not collapse into one sha."""
+    from main2main_flow import flow as flow_mod
+
+    payload = {"v": b"diff\x8b"}
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"", b""))
+    monkeypatch.setattr(flow_mod, "run_git_bytes",
+                        lambda *a, **k: payload["v"])
+    first = flow_mod.Main2MainFlow._working_tree_diff_sha(None, str(tmp_path))
+    payload["v"] = b"diff\x8b\x8b"
+    second = flow_mod.Main2MainFlow._working_tree_diff_sha(None, str(tmp_path))
+    assert len(first) == 64
+    assert first != second
+
+
+def test_working_tree_diff_sha_on_real_non_utf8_tree(tmp_path: Path) -> None:
+    """The exact run-47524837508 shape, end to end and unmocked.
+
+    A non-UTF-8 (but NUL-free, so git calls it text) file in the working
+    tree makes ``git diff HEAD`` emit raw bytes; the flow hashed that diff in
+    ``_working_tree_diff_sha`` and died with
+    ``'utf-8' codec can't decode byte 0x8b in position 1898450``, one second
+    after the adapter's gate fix had landed -> the whole run shipped nothing.
+    """
+    from main2main_flow import flow as flow_mod
+
+    repo = tmp_path / "ascend"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    (repo / "source.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "init")
+    # Latin-1 dump: no NUL bytes, so git classifies it as text and prints it.
+    (repo / "engine-dump.txt").write_bytes(b"caf\xe9 \x8b\x8b invalid utf-8\n")
+    # `git diff HEAD` only sees the file once it is intent-to-add — exactly
+    # what the flow's `git add -N .` does before hashing the tree.
+    _git(repo, "add", "-N", ".")
+    # Both the lenient text API and the sha must survive it.
+    diff = utils_mod.run_git(repo, "diff", "HEAD")
+    assert "engine-dump.txt" in diff
+    sha = flow_mod.Main2MainFlow._working_tree_diff_sha(None, str(repo))
+    assert len(sha) == 64
+    int(sha, 16)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def test_quarantine_keeps_test_artifacts_out_of_the_diff(tmp_path: Path) -> None:
+    """e2e output dropped mid-run is ignored; pre-run adapter files are not."""
+    repo = tmp_path / "ascend"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    (repo / "source.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "init")
+    # The adapter's new file exists BEFORE the run -> never quarantined.
+    (repo / "adapter_new.py").write_text("y = 2\n", encoding="utf-8")
+    before = utils_mod.untracked_paths(repo)
+    assert "adapter_new.py" in before
+    # The test run drops a non-UTF-8 artifact into the repo root.
+    (repo / "crash-dump.bin").write_bytes(b"\x8b\x8b" * 1024)
+    new = utils_mod.quarantine_untracked(repo, before)
+    assert new == ["crash-dump.bin"]
+    assert utils_mod.untracked_paths(repo) == {"adapter_new.py"}
+    exclude = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "/crash-dump.bin" in exclude
