@@ -49,6 +49,10 @@ _STALE_SECONDS = 300
 # (observed 26 min of non-event output in an adapter-qa session).
 _EVENT_STALE_SECONDS = 600
 _MAX_STALE_RETRIES = 3
+# How many times a context-limit rejection may drop the session and retry
+# with a fresh one.  ONE is enough: the continuation history is the poison,
+# so a second fresh session re-sends the same (already bounded) prompt.
+_MAX_SESSION_RESETS = 1
 _DEFAULT_MODEL = os.environ.get("MAIN2MAIN_MODEL", "deepseek/deepseek-flash")
 
 # Per-file budget for inlining error_logs content into the prompt.  Kept
@@ -56,6 +60,13 @@ _DEFAULT_MODEL = os.environ.get("MAIN2MAIN_MODEL", "deepseek/deepseek-flash")
 # text slows each call.  Head+tail truncation (not head-only) preserves the
 # last failure's summary and the final traceback.
 _ERROR_INLINE_LIMIT = 24000
+# Total inlined error budget across ALL error_logs files.  The per-file limit
+# alone let a fix prompt carry quality_gate.json + a 47KB UT transcript + e2e
+# logs, and every tool call re-processes that text (run 47376794639's gate
+# prompt was one of the inputs that pushed the shared session past the model's
+# 1M-token context limit).  Head+tail again: the first failures and the last
+# traceback are the actionable ends.
+_ERROR_INLINE_TOTAL_LIMIT = 60000
 
 # Prompts larger than this are piped to opencode via stdin instead of
 # being passed as a positional argv element (Linux MAX_ARG_STRLEN = 128 KiB
@@ -197,6 +208,15 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
                 if p.strip() and Path(p.strip()).exists()
             ]
             error_content = "\n\n".join(parts)
+        if len(error_content) > _ERROR_INLINE_TOTAL_LIMIT:
+            head = int(_ERROR_INLINE_TOTAL_LIMIT * _ERROR_INLINE_HEAD_FRAC)
+            mark = (f"\n...[truncated {len(error_content) - _ERROR_INLINE_TOTAL_LIMIT} "
+                    f"chars of error logs; read the files listed above for the "
+                    f"full text]...\n")
+            tail = _ERROR_INLINE_TOTAL_LIMIT - head - len(mark)
+            ts_print(f"[opencode] error_logs inlined {len(error_content)} chars "
+                     f"→ capped at {_ERROR_INLINE_TOTAL_LIMIT} (prompt budget)")
+            error_content = error_content[:head] + mark + error_content[-tail:]
     ctx["error_content"] = error_content or "(none)"
 
     return template.format_map(ctx), refs_loaded
@@ -236,6 +256,11 @@ class AdaptResult(BaseModel):
     is_noop: bool = Field(default=False)
     step_summary: str = Field(default="")
     session_id: str = Field(default="")
+    # Set when the adapter subprocess never got to work: a context-limit or
+    # non-retryable API rejection.  Callers MUST treat this as "not
+    # attempted" (environment failure), never as "no-op" — run 47376794639
+    # shipped 18 no-op steps on top of sessions that 400'd out.
+    fatal_reason: str = Field(default="")
 
 
 # ── main entry point ──────────────────────────────────────────────────────────
@@ -258,19 +283,54 @@ def run_opencode_adapter(inputs: dict[str, Any],
     ci_snap = ci_guard.snapshot(ascend_path) if ascend_path else {}
     all_lines: list[str] = []
     last_reason: _StopReason | None = None
+    fatal_reason = ""
+    session_resets_left = _MAX_SESSION_RESETS
     try:
         for attempt in range(_MAX_STALE_RETRIES + 1):
             _print_prompt(prompt, attempt, refs_loaded)
             if log_path:
                 _log_prompt(prompt, attempt, log_path)
 
-            lines, reason, sid, rc = _run_once(prompt, log_path, raw_path, stderr_path,
-                                               session_id, model=role_model)
+            res = _run_once(prompt, log_path, raw_path, stderr_path,
+                            session_id, model=role_model)
+            # Tolerate test doubles / older callers returning the 4-tuple.
+            lines, reason, sid, rc = res[:4]
+            api_err = res[4] if len(res) > 4 else None
             all_lines.extend(lines)
             last_reason = reason
             if sid:
                 new_session_id = sid
                 session_id = sid  # retries also use the same session
+
+            # An unrecoverable API rejection is not a "hard failure" to be
+            # retried three times on the same poisoned session (run
+            # 47376794639: 24 identical 400s, 5 gate fix rounds, zero edits,
+            # no PR).  A context-limit rejection gets ONE fresh-session
+            # retry; anything else non-retryable stops immediately.
+            if reason in ("context_limit", "fatal_api"):
+                detail = str((api_err or {}).get("message", ""))[:300]
+                if reason == "context_limit" and session_resets_left > 0:
+                    session_resets_left -= 1
+                    ts_print(
+                        f"\n[opencode] CONTEXT LIMIT on session "
+                        f"{session_id or '(new)'} — dropping it and retrying "
+                        f"once with a FRESH session (the accumulated history "
+                        f"can never fit again)", flush=True)
+                    session_id = ""
+                    new_session_id = ""
+                    prompt = base_prompt
+                    continue
+                fatal_reason = f"{reason}: {detail}".rstrip(": ")
+                if reason == "context_limit":
+                    # Never hand a poisoned session back to the caller: a
+                    # fresh session must be opened for the next attempt.
+                    new_session_id = ""
+                ts_print(f"\n[opencode] FATAL API ERROR ({reason}) — {detail}",
+                         flush=True)
+                ts_print("[opencode] not retrying the same session: the "
+                         "adapter never ran, so this is an environment "
+                         "failure, not a failed adaptation", flush=True)
+                break
 
             # A session-budget kill is final: the retry loop must not re-enter
             # (that is how a "60min cap" became an 80min attempt-1 in run
@@ -331,8 +391,11 @@ def run_opencode_adapter(inputs: dict[str, Any],
                              f"adapter session ({inputs.get('role', 'adapter')})")
     result = _build_result(step_path, inputs.get("ascend_path", ""), "".join(all_lines))
     result.session_id = new_session_id
+    result.fatal_reason = fatal_reason
     if last_reason and not result.step_summary:
-        result.step_summary = f"opencode process stopped due to {last_reason}"
+        result.step_summary = (
+            f"opencode adapter unavailable: {fatal_reason}" if fatal_reason
+            else f"opencode process stopped due to {last_reason}")
     return result
 
 
@@ -350,14 +413,46 @@ def run_opencode_review(
     output, stale_timeout + total_timeout + retry) but for review-only use.
     Returns (output_text, session_id).
     """
-    lines, _reason, sid, _rc = _run_once(
+    lines, _reason, sid, _rc, _api = _run_once(
         prompt, log_path, raw_path, stderr_path, session_id or None,
         model=model,
     )
     return "".join(lines), sid or ""
 
 
-_StopReason = Literal["stale_timeout", "event_stale_timeout", "total_timeout"]
+_StopReason = Literal["stale_timeout", "event_stale_timeout", "total_timeout",
+                      "context_limit", "fatal_api"]
+
+
+def _parse_api_error(ev: dict) -> dict | None:
+    """Normalise an opencode error event (``{"type": "error", "error": ...}``).
+
+    opencode emits provider errors as events on stdout, not as a non-zero
+    exit alone, so the runner has to read them to tell a retryable blip from
+    a request the model will never accept (context overflow: the same
+    session can only ever produce the same 400).
+    """
+    err = ev.get("error")
+    if not isinstance(err, dict):
+        return None
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    return {
+        "name": str(err.get("name") or ""),
+        "message": str(data.get("message") or err.get("message") or ""),
+        "status_code": data.get("statusCode", err.get("statusCode")),
+        "retryable": data.get("isRetryable", err.get("isRetryable")),
+    }
+
+
+def _classify_api_error(api_err: dict) -> _StopReason | None:
+    """Map a parsed provider error to a terminal stop reason (None = retry)."""
+    msg = str(api_err.get("message", "")).lower()
+    if ("context limit" in msg or "context_length" in msg
+            or "maximum context" in msg or "too many tokens" in msg):
+        return "context_limit"
+    if api_err.get("retryable") is False:
+        return "fatal_api"
+    return None
 
 
 def _print_prompt(prompt: str, attempt: int, refs: list[str] | None = None) -> None:
@@ -383,7 +478,7 @@ def _run_once(
     stderr_path: Path | None,
     session_id: str | None = None,
     model: str | None = None,
-) -> tuple[list[str], _StopReason | None, str, int]:
+) -> tuple[list[str], _StopReason | None, str, int, dict | None]:
     stderr_fh = stderr_path.open("a", encoding="utf-8") if stderr_path else None
     # opencode >=2.x uses --auto, older versions use --dangerously-skip-permissions
     auto_flag = "--dangerously-skip-permissions"
@@ -452,6 +547,7 @@ def _run_once(
     last_event_time = time.monotonic()
     stop_reason: _StopReason | None = None
     extracted_sid = ""
+    api_error: dict | None = None
 
     try:
         while True:
@@ -492,6 +588,9 @@ def _run_once(
                     extracted_sid = ev.get("sessionID", "")
                 if ev.get("type"):
                     last_event_time = time.monotonic()
+                parsed = _parse_api_error(ev)
+                if parsed is not None:
+                    api_error = parsed
             if raw_fh:
                 raw_fh.write(line)
             _print_event(line, state)
@@ -512,7 +611,13 @@ def _run_once(
         stop_reason = stop_reason or "total_timeout"
         proc.wait(timeout=10)
 
-    return state.lines, stop_reason, extracted_sid, proc.returncode
+    if stop_reason is None and api_error is not None:
+        stop_reason = _classify_api_error(api_error)
+        if stop_reason is not None:
+            ts_print(f"[opencode] provider error ({stop_reason}): "
+                     f"{api_error.get('message', '')[:300]}", flush=True)
+
+    return state.lines, stop_reason, extracted_sid, proc.returncode, api_error
 
 
 # ── event state ───────────────────────────────────────────────────────────────

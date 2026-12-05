@@ -52,7 +52,7 @@ def _returns(endpoint: dict) -> str:
     contract = endpoint.get("return_contract") or {}
     if contract.get("status") != "exact":
         return "返回值证据不足，需核验源码"
-    variants = contract.get("variants", [])
+    variants = contract.get("variants") or []
     values = []
     for variant in variants:
         value = "None" if variant.get("kind") == "none" else variant.get("type_ref") or variant.get("kind", "未知")
@@ -73,9 +73,17 @@ def _problem_type(kind):
 
 def _trigger(finding):
     kind = finding.get("contract_kind")
+    # The analyzer emits "details"/"parameter_delta" as JSON null on paths
+    # that never computed a delta (262 of 313 call_arguments findings in run
+    # 47376794639's range).  A chained .get() on that null killed the whole
+    # QA Markdown render, so the 11-minute scan was discarded and the run
+    # continued without any interface evidence.
+    details = finding.get("details") or {}
     if kind == "call_arguments":
-        removed = [p["name"] for p in finding.get("details", {}).get("parameter_delta", {}).get("removed", [])]
-        signature = finding["downstream"].get("signature")
+        delta = details.get("parameter_delta") or {}
+        removed = [p.get("name") for p in (delta.get("removed") or [])
+                   if isinstance(p, dict) and p.get("name")]
+        signature = (finding.get("downstream") or {}).get("signature")
         required = {name for group in (signature[1], signature[2], signature[4]) for name, flag in group if flag} if signature else set()
         missing = [name for name in removed if name in required]
         if missing:
@@ -86,7 +94,7 @@ def _trigger(finding):
         return (f"下游返回契约为 `{_returns(finding['downstream'])}`，新版上游要求 `{_returns(finding['upstream']['new'])}`。"
                 "调用方依赖该返回值时可能得不到期望结果；即使修正入参，返回行为仍须单独适配。")
     if kind == "required_instance_attribute":
-        attribute = finding.get("details", {}).get("required_attribute", "所需字段")
+        attribute = details.get("required_attribute") or "所需字段"
         qualification = ("当前检测将其列为不兼容候选，仍须核验实际构造与读取路径。"
                          if finding.get("classification") == "introduced_break"
                          else "当前未决记录本身未证明新增字段缺失。")
@@ -99,8 +107,8 @@ def render_qa(report: dict, inputs: dict, roots: dict[str, Path], resolution: di
     findings = report["findings"]
     selected = [f for f in findings if f["classification"] == "introduced_break"]
     pending = [f for f in findings if f["classification"] == "analysis_unresolved"
-               and (f.get("gates", {}).get("contract_changed") is True
-                    or f.get("details", {}).get("contract_change_status") == "unresolved")]
+               and ((f.get("gates") or {}).get("contract_changed") is True
+                    or (f.get("details") or {}).get("contract_change_status") == "unresolved")]
     groups = {}
     for finding in selected + pending:
         groups.setdefault(_interface_key(finding), []).append(finding)
@@ -192,7 +200,8 @@ def render_qa(report: dict, inputs: dict, roots: dict[str, Path], resolution: di
             signature, behavior = signature.replace("|", r"\|"), behavior.replace("|", r"\|")
             text += [f"| {name} | `{signature}` | `{behavior}` | {source(declaration['endpoint'] if declaration else endpoint, side)} |"]
         text += ["", "签名来自所列源码声明；装饰器、继承绑定及运行时替换须结合依赖关系核验。\n"]
-        inherited = sorted({name for f in members for name in f.get("details", {}).get("inherited_members", [])})
+        inherited = sorted({name for f in members
+                            for name in ((f.get("details") or {}).get("inherited_members") or [])})
         if inherited:
             text += ["关联继承成员：\n", *[f"- `{name}`" for name in inherited], ""]
         text += ["### 4. 下游扫描基线\n", f"固定提交：`{inputs['vllm_ascend_sha']}`；不是适配后的实时工作树。\n",
@@ -214,7 +223,7 @@ def render_qa(report: dict, inputs: dict, roots: dict[str, Path], resolution: di
             text += [f"- 下游实现 `{_symbol(endpoint)}`：`{signature}`；返回行为：`{behavior}`；证据 {source(endpoint)}。"]
         installations, dependencies = set(), set()
         for finding in members:
-            for evidence in finding.get("evidence", []):
+            for evidence in finding.get("evidence") or []:
                 if finding["relation"] == "monkey_patch" and evidence.get("file"):
                     installations.add((source(evidence), tuple(evidence.get("guards", []))))
                 dependency = evidence.get("downstream_file")
@@ -251,7 +260,9 @@ def render_qa(report: dict, inputs: dict, roots: dict[str, Path], resolution: di
             text += [f"#### {root_id} — {_problem_type(first.get('contract_kind'))}\n", f"检查维度：{dimension}；原始状态：{status}。\n",
                      _trigger(first), "\n原始检测备注：\n"]
             for side, label in (("old", "旧版"), ("new", "新版")):
-                reasons = dict.fromkeys(f.get("compatibility", {}).get(side, {}).get("reason", "证据不足") for f in items)
+                reasons = dict.fromkeys(
+                    ((f.get("compatibility") or {}).get(side) or {}).get("reason", "证据不足")
+                    for f in items)
                 text += [f"- {label}解析：" + "；".join(reasons) + "。"]
             if first.get("contract_kind") == "required_instance_attribute":
                 text += ["- 新版字段初始化证据只证明字段存在，不代表调用时值或生命周期有效。"]

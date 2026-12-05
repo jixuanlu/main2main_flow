@@ -1,0 +1,12 @@
+{
+  "modules": [
+    "acl",
+    "hixl",
+    "vllm_ascend.vllm_ascend_C"
+  ],
+  "codes": [
+    "import-untyped",
+    "import-not-found"
+  ],
+  "note": "Environment-shaped mypy noise, not adaptation drift. The gate's lint venv runs with --system-site-packages, so it sees the NPU runtime's untyped extensions (acl, hixl) and the tree's unbuilt C extension, while CI's lint image installs none of them (the same imports resolve there). Only [import-untyped]/[import-not-found] on these exact modules is ignored; any vllm.* module always blocks. Run 47376794639: 4 of 44 gate mypy issues were these."
+}

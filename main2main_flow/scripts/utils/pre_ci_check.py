@@ -879,6 +879,8 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     fatal_units: set[str] = set()
     missing_paths: set[str] = set()
     real_filtered_issues = False
+    env_noise_total = 0
+    env_modules = _load_mypy_env_baseline()
 
     # Type-check against each vllm tree: the pinned main checkout plus,
     # when available, the release-tag worktree.  The release pass catches
@@ -964,6 +966,9 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             ts_print(output.strip())
             ts_print(f"[pre_ci] === mypy [{tree_label}] output end "
                      f"(py={py_ver}, exit={r.returncode}) ===")
+            env_noise_total += sum(
+                1 for ln in output.splitlines()
+                if _is_env_noise_mypy_line(ln.strip(), env_modules))
             all_output.append(f"--- [{tree_label}] python {py_ver} "
                               f"(exit={r.returncode}) ---\n{output}")
             if filter_sigs is not None:
@@ -993,13 +998,17 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
         vers = "/".join(main_vers)
         ts_print("\n[pre_ci] mypy: OK (all python versions clean on all trees)")
         return {"violations": [],
-                "detail": f"mypy clean ({vers}, {trees_ran})",
+                "detail": f"mypy clean ({vers}, {trees_ran})"
+                          + (f"; {env_noise_total} environment-shaped "
+                             f"error(s) ignored" if env_noise_total else ""),
                 "harness_error": False}
 
     if filter_sigs is not None:
         uniq: list[str] = []
         seen_filtered: set[str] = set()
         for line in matched:
+            if _is_env_noise_mypy_line(line, env_modules):
+                continue
             if line not in seen_filtered:
                 seen_filtered.add(line)
                 uniq.append(line)
@@ -1020,7 +1029,10 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                      "mypy fatal (can't read file)")
         return {"violations": uniq,
                 "detail": f"{len(uniq)} mypy issue(s) "
-                          f"({', '.join(failed_units)}){note}",
+                          f"({', '.join(failed_units)}){note}"
+                          + (f"; {env_noise_total} environment-shaped "
+                             f"error(s) ignored" if env_noise_total and not uniq
+                             else ""),
                 "harness_error": harness_error}
 
     _MYPY_ERR_RE = re.compile(r"^(.+\.py):(\d+):(?:\d+:)?\s*error:")
@@ -1032,9 +1044,16 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     baseline = _load_base_mypy_issues() if apply_baseline else set()
     seen: set[str] = set()
     ignored_keys: set[str] = set()
+    env_ignored: list[str] = []
     for line in "\n".join(all_output).splitlines():
         stripped = line.strip()
         if _MYPY_ERR_RE.search(stripped):
+            if _is_env_noise_mypy_line(stripped, env_modules):
+                # The runner cannot see the module the way CI does (untyped
+                # NPU extension / unbuilt C extension visible only here).
+                # Report it, never block on it — CI's lint image resolves it.
+                env_ignored.append(stripped)
+                continue
             key = _mypy_issue_key(stripped)
             if key and key in baseline:
                 ignored_keys.add(key)
@@ -1043,7 +1062,14 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 seen.add(stripped)
                 all_violations.append(stripped)
     ignored = len(ignored_keys)
+    if env_ignored:
+        ts_print(f"\n[pre_ci] mypy: {len(env_ignored)} environment-shaped "
+                 f"error(s) ignored (missing stubs for untyped runtime "
+                 f"modules; CI resolves them): "
+                 f"{', '.join(sorted({ln.split(':', 1)[0] for ln in env_ignored}))}")
 
+    env_note = (f"; {len(env_ignored)} environment-shaped error(s) ignored"
+                if env_ignored else "")
     if all_violations:
         ts_print(f"\n[pre_ci] mypy: {len(all_violations)} unique issue(s):")
         for v in all_violations[:20]:
@@ -1052,15 +1078,21 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"  ... and {len(all_violations) - 20} more (see pre_ci_check.json)")
         return {"violations": all_violations,
                 "detail": f"{len(all_violations)} mypy issue(s) "
-                          f"({', '.join(failed_units)})",
+                          f"({', '.join(failed_units)}){env_note}",
                 "harness_error": False}
-    if ignored:
-        ts_print(f"\n[pre_ci] mypy: ignoring {ignored} pre-existing "
-                 f"baseline issue(s)")
-        return {"violations": [],
-                "detail": f"mypy clean after ignoring {ignored} "
-                          f"pre-existing baseline issue(s) "
-                          f"({', '.join(failed_units)})",
+    if ignored or env_ignored:
+        if ignored:
+            ts_print(f"\n[pre_ci] mypy: ignoring {ignored} pre-existing "
+                     f"baseline issue(s)")
+        if ignored:
+            clean_detail = (f"mypy clean after ignoring {ignored} "
+                            f"pre-existing baseline issue(s){env_note} "
+                            f"({', '.join(failed_units)})")
+        else:
+            clean_detail = (f"mypy clean after ignoring {len(env_ignored)} "
+                            f"environment-shaped error(s) "
+                            f"({', '.join(failed_units)})")
+        return {"violations": [], "detail": clean_detail,
                 "harness_error": False}
     harness_error = (bool(failed_units)
                      and all(u in fatal_units for u in failed_units))
@@ -1216,11 +1248,86 @@ def reset_base_snapshots() -> None:
         _discard_base_snapshot(path, "base snapshot")
 
 
+_MYPY_ENV_BASELINE_FILE = Path(__file__).parent / "mypy_env_baseline.json"
+# mypy messages that mean "this runner cannot see the module the way CI does",
+# not "the adaptation broke a type contract": the gate's lint venv inherits
+# the NPU runtime via --system-site-packages, so untyped C extensions are
+# visible here but absent from CI's lint image.
+_MYPY_ENV_CODES = ("[import-untyped]", "[import-not-found]")
+_MYPY_QUOTED_MODULE_RE = re.compile(r'"([\w.]+)"')
+
+
+def _load_mypy_env_baseline() -> set[str]:
+    """Modules whose untyped/missing-import mypy noise is environment-shaped."""
+    if os.environ.get("MAIN2MAIN_MYPY_ENV_BASELINE", "1").lower() in (
+            "0", "false", "no", "off"):
+        return set()
+    try:
+        data = json.loads(
+            _MYPY_ENV_BASELINE_FILE.read_text(encoding="utf-8"))
+        return set(data.get("modules", []))
+    except Exception:
+        return set()
+
+
+def _is_env_noise_mypy_line(line: str, modules: set[str]) -> bool:
+    """True for an untyped/missing-import error naming a baselined module.
+
+    Exact module match only — a ``vllm.*`` module disappearing is always a
+    real break (the ``mypy-tests-imports`` audit exists for that).
+    """
+    if not modules or not any(code in line for code in _MYPY_ENV_CODES):
+        return False
+    return bool(set(_MYPY_QUOTED_MODULE_RE.findall(line)) & modules)
+
+
 def _base_import_baseline_enabled() -> bool:
     """MAIN2MAIN_BASE_IMPORT_BASELINE=0 restores the old (unexempted) check."""
     return os.environ.get(
         "MAIN2MAIN_BASE_IMPORT_BASELINE", "1").lower() not in (
             "0", "false", "no", "off")
+
+
+def _full_import_scan_enabled() -> bool:
+    """Whole-tree import scan switch (default ON, ``..._FULL=0`` disables).
+
+    The diff-only check cannot see the shape that broke run 47376794639: the
+    target vllm commit DELETED ``...mamba.linear.minimax_linear_attn`` but
+    ``vllm_ascend/ops/bailing_moe_linear_attn.py`` was unchanged, so the
+    import never entered the added-line set.  Every no-op step therefore
+    verified "nothing to check" and the deletion only surfaced as a UT
+    collection crash in the push-time gate.  Scanning ``vllm_ascend/**`` for
+    ``from vllm.X`` module existence is pure file I/O (seconds), so it runs
+    by default on both the per-step checks and the gate.
+    """
+    return os.environ.get(
+        "MAIN2MAIN_BROKEN_IMPORTS_FULL", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _all_vllm_import_lines(repo: Path) -> list[dict[str, str]]:
+    """Every ``from vllm.X`` import line under ``vllm_ascend/``.
+
+    Entries carry ``scan_only``: they are existence-checked only.  The
+    per-line auto-fix (appending ``# type: ignore[import-not-found]`` to a
+    guarded import) and the release-symbol check stay diff-only — touching
+    or rejecting an UNMODIFIED file would add unrelated churn to a PR.
+    """
+    root = repo / "vllm_ascend"
+    entries: list[dict[str, str]] = []
+    if not root.is_dir():
+        return entries
+    for path in sorted(root.rglob("*.py")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = path.relative_to(repo).as_posix()
+        for lineno, raw in enumerate(text.splitlines(), 1):
+            if raw.strip().startswith("from vllm."):
+                entries.append({"file": rel, "line_no": str(lineno),
+                                "text": raw, "scan_only": "1"})
+    return entries
 
 
 def _load_base_broken_imports() -> set[str]:
@@ -1241,8 +1348,10 @@ def _load_base_broken_imports() -> set[str]:
 
 def _check_broken_imports(repo: Path, vllm_path: str | Path,
                           vllm_release_path: str | Path | None = None,
-                          auto_fix: bool = True) -> dict:
-    """Verify newly-added ``from vllm.X`` imports.
+                          auto_fix: bool = True, *,
+                          scan_all: bool = False,
+                          apply_baseline: bool = True) -> dict:
+    """Verify ``from vllm.X`` imports against the target vllm tree.
 
     1. Module must exist in the vllm tree (file or package dir).
     2. If the import is inside a ``vllm_version_is`` guard block, the line
@@ -1256,16 +1365,26 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
        (PRs #14517/#14580).  CI's pre-commit mypy resolves against the main
        tree only, so this is the only check that can see the class.
 
+    ``scan_all`` also existence-checks every ``from vllm.X`` import under
+    ``vllm_ascend/``, not just the added lines.  That is the ONLY way to see
+    an upstream module deletion hit an unchanged ascend file (run
+    47376794639: ``minimax_linear_attn`` vanished from vllm, the ops file
+    still imported it, and 18 no-op steps each verified "no diff to check").
+    Scan entries are existence-only (no auto-fix, no symbol audit) and are
+    exempted through the same base-tree snapshot.
+
+    ``apply_baseline=False`` returns raw keys — that is how
+    :func:`compute_base_broken_imports` records the snapshot itself.
+
     Violations carry a stable key (``file|kind|module|symbol``, no line
     number — adaptation shifts lines) so the base-tree snapshot taken by
-    :func:`compute_base_broken_imports` can exempt pre-existing ones.  With
-    ``auto_fix=False`` the check is detection-only (the snapshot must not
-    modify the tree) and the baseline filter is skipped so every raw key is
-    returned.
+    :func:`compute_base_broken_imports` can exempt pre-existing ones.
     """
     vllm_src = Path(vllm_path) / "vllm"
     release_src = Path(vllm_release_path) / "vllm" if vllm_release_path else None
-    added_lines = _get_added_lines(repo)
+    entries = list(_get_added_lines(repo))
+    if scan_all:
+        entries += _all_vllm_import_lines(repo)
     violations: list[tuple[str, str]] = []
     _indent_cache: dict[str, set[int]] = {}
 
@@ -1296,10 +1415,11 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
         _indent_cache[fname] = guarded
         return guarded
 
-    for entry in added_lines:
+    for entry in entries:
         line = entry["text"].strip()
         if not line.startswith("from vllm."):
             continue
+        scan_only = entry.get("scan_only") == "1"
         parts = line.replace(",", " ").split()
         if len(parts) < 2:
             continue
@@ -1310,13 +1430,20 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
         exists = base.with_suffix(".py").exists() or (base / "__init__.py").exists()
 
         if not exists:
+            hint = ""
+            if "# type: ignore[import-not-found]" in line:
+                # A silenced import is the WORST shape: mypy stays quiet and
+                # the crash only happens at import time (the gate's UT
+                # collection error).  Name it explicitly.
+                hint = " (silenced by a type: ignore comment — still crashes " \
+                       "at import time)"
             violations.append((
                 f"{entry['file']}|module|{mod}|",
-                f"{entry['file']}:{entry['line_no']}: module not found — {line}"))
+                f"{entry['file']}:{entry['line_no']}: module not found{hint} — {line}"))
             continue
 
         has_ignore = "# type: ignore[import-not-found]" in line
-        if auto_fix and not has_ignore and \
+        if not scan_only and auto_fix and not has_ignore and \
                 int(entry["line_no"]) in _guarded_lines(entry["file"]):
             # Auto-fix: append the comment to the import line in the source file.
             # This is a purely mechanical fix — no logic change, no reason to
@@ -1334,7 +1461,9 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
         # Symbol-level check against the pinned release tree: an unguarded
         # module-level import of a main-only symbol crashes the whole lane
         # at import time (BatchReqState in #14517, cp_local_slot in #14580).
-        if release_src is not None and not has_ignore and \
+        # Diff-only: scan entries describe unchanged files, whose symbol
+        # drift predates this adaptation (the release smoke owns it).
+        if release_src is not None and not scan_only and not has_ignore and \
                 int(entry["line_no"]) not in _guarded_lines(entry["file"]):
             if "import" in parts:
                 idx = parts.index("import")
@@ -1353,15 +1482,21 @@ def _check_broken_imports(repo: Path, vllm_path: str | Path,
                             f"unguarded import crashes it at import time ({line})"))
 
     # Exempt violations already present in the pristine base tree (recorded
-    # at kickoff).  auto_fix=False is the snapshot itself: raw keys only.
-    baseline = _load_base_broken_imports() if auto_fix else set()
+    # at kickoff).  apply_baseline=False is the snapshot itself: raw keys only.
+    baseline = _load_base_broken_imports() if apply_baseline else set()
     kept: list[str] = []
     keys: list[str] = []
     ignored = 0
+    seen_keys: set[str] = set()
     for key, text in violations:
         if key in baseline:
             ignored += 1
             continue
+        # scan_all also re-reads added lines from the whole tree: one bad
+        # import must be reported once, not once per source.
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         keys.append(key)
         kept.append(text)
     detail = ""
@@ -1403,7 +1538,8 @@ def compute_base_broken_imports(
     ts_print("[pre_ci] broken_imports: snapshotting base-tree baseline ...")
     try:
         result = _check_broken_imports(repo, vllm_path, vllm_release_path,
-                                       auto_fix=False)
+                                       auto_fix=False, apply_baseline=False,
+                                       scan_all=_full_import_scan_enabled())
     except Exception as exc:  # noqa: BLE001 — snapshot must never kill a run
         ts_print(f"[pre_ci] broken_imports: base-tree baseline snapshot "
                  f"failed: {exc}")
@@ -1716,12 +1852,14 @@ def run_check(ascend_path: str | Path, release_tag: str,
     """Run pre-CI checks on the vllm-ascend working tree.
 
     Returns a dict with 'all_passed' (bool) and 'checks' (list of check results).
-    If `vllm_path` is provided, also verifies that any new ``from vllm.X``
-    imports in changed Python files reference modules that actually exist,
-    and (with ``statics=True``) runs the mypy + CPU-UT gates (main vllm
-    version).  If `vllm_release_path` is also provided, mypy runs a second
-    pass against the release tree and imported SYMBOLS must exist there too
-    (unguarded main-only imports crash the release lane).
+    If `vllm_path` is provided, also verifies that every ``from vllm.X``
+    import under ``vllm_ascend/`` references a module that actually exists
+    (whole-tree scan, not just the added lines: run 47376794639's deletion
+    landed on an unchanged file), and (with ``statics=True``) runs the mypy
+    + CPU-UT gates (main vllm version).  If `vllm_release_path` is also
+    provided, mypy runs a second pass against the release tree and imported
+    SYMBOLS must exist there too (unguarded main-only imports crash the
+    release lane).
 
     ``statics=False`` defers mypy + CPU-UT to the final quality gate and
     records them as ``skipped`` (never failing) with a detail pointing at
@@ -1743,8 +1881,10 @@ def run_check(ascend_path: str | Path, release_tag: str,
         added_lines = _get_added_lines(repo)
         versions = _check_version_strings(added_lines, release_tag)
         temps = _check_temp_files(repo)
-        imports = (_check_broken_imports(repo, vllm_path, vllm_release_path)
-                   if vllm_path else {"violations": []})
+        imports = (_check_broken_imports(
+            repo, vllm_path, vllm_release_path,
+            scan_all=_full_import_scan_enabled())
+            if vllm_path else {"violations": []})
     except subprocess.CalledProcessError as exc:
         return {
             "all_passed": False,

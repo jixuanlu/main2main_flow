@@ -35,9 +35,11 @@ import re
 from pathlib import Path
 
 from main2main_flow.scripts.utils.pre_ci_check import (
+    _check_broken_imports,
     _check_format,
     _check_mypy,
     _check_ut,
+    _full_import_scan_enabled,
 )
 from main2main_flow.scripts.utils.utils import (
     PRE_CI_FORMAT_AUTOFIX_FILE,
@@ -54,7 +56,7 @@ _VLLM_MISSING_MODULE_SIGS = (
     'Cannot find implementation or library stub for module named "vllm.',
 )
 
-_ALL_CHECKS = ("format", "mypy", "mypy-tests-imports", "ut")
+_ALL_CHECKS = ("format", "mypy", "mypy-tests-imports", "vllm-imports", "ut")
 
 # Reduced UT rounds write their own transcript so the full-batch log stays
 # available to the fix adapter (a reduced round would otherwise truncate it:
@@ -74,6 +76,43 @@ def _not_run(name: str) -> dict:
                   "round's failures are re-run; a full pass confirms)",
         "violations": [],
     }
+
+
+def _check_vllm_imports(repo: Path, vllm_path: str | Path,
+                        vllm_release_path: str | Path | None) -> dict:
+    """Module-existence audit of every ``from vllm.X`` under ``vllm_ascend/``.
+
+    The per-step broken-import check only looks at ADDED lines, so an
+    upstream module deletion that lands on an UNCHANGED ascend file is
+    invisible to every step (run 47376794639: vllm removed
+    ``...mamba.linear.minimax_linear_attn`` while
+    ``vllm_ascend/ops/bailing_moe_linear_attn.py`` kept importing it — the
+    import only surfaced as a UT collection crash in this gate, after 18
+    no-op steps had each verified "nothing to check").  Scanning the tree is
+    seconds of file I/O, so the gate always runs it; the kickoff base-tree
+    snapshot (``base_broken_imports.json``) exempts pre-existing violations.
+    """
+    if not (Path(vllm_path) / "vllm").is_dir():
+        return {"violations": [], "skipped": True,
+                "detail": f"no vllm source at {vllm_path} — import scan skipped"}
+    if not _full_import_scan_enabled():
+        return {"violations": [], "skipped": True,
+                "detail": "whole-tree import scan disabled by "
+                          "MAIN2MAIN_BROKEN_IMPORTS_FULL=0"}
+    try:
+        res = _check_broken_imports(repo, vllm_path, vllm_release_path,
+                                    auto_fix=False, scan_all=True)
+    except Exception as exc:  # noqa: BLE001 — a scan failure must not certify
+        return {"violations": [], "skipped": True,
+                "detail": f"import scan could not run: {exc}"}
+    violations = res.get("violations", [])
+    detail = (f"{len(violations)} broken vllm import(s) under vllm_ascend/"
+              if violations else
+              "every vllm import under vllm_ascend/ resolves to an existing "
+              "module")
+    if res.get("ignored"):
+        detail += f" ({res['ignored']} pre-existing baseline violation(s) ignored)"
+    return {"violations": violations, "detail": detail}
 
 
 def run_final_quality_gate(
@@ -98,9 +137,12 @@ def run_final_quality_gate(
     ``scope`` runs a REDUCED round: ``None`` (or ``{}``) certifies the
     whole gate.  Recognised keys:
 
-    ``checks``          check names to run (default: all four).  ``format``
+    ``checks``          check names to run (default: all five).  ``format``
                         always runs regardless — its ``--fix`` hooks mutate
                         the tree and must finish before anything reads it.
+                        ``vllm-imports`` also always runs: it is pure file
+                        I/O and is the only check that sees an upstream
+                        module deletion land on an UNCHANGED ascend file.
     ``ut_nodes``        node IDs / file paths for the UT batch (default:
                         the whole ``tests/ut`` set).
     ``ut_release``      also run the release-lane UT batch (default True).
@@ -204,6 +246,10 @@ def run_final_quality_gate(
         )
     else:
         test_imports = _not_run("mypy-tests-imports")
+    # Whole-tree vllm import existence: always runs (file I/O only) — a
+    # reduced scope must not be able to skip the check that catches an
+    # upstream module deletion on an unchanged ascend file.
+    imports_scan = _check_vllm_imports(repo, vllm_path, vllm_release_path)
     if run_ut:
         ut = _check_ut(
             repo, vllm_path,
@@ -225,6 +271,8 @@ def run_final_quality_gate(
     mypy_ok = len(mypy["violations"]) == 0 or mypy.get("skipped", False)
     imports_ok = (len(test_imports["violations"]) == 0
                   or test_imports.get("skipped", False))
+    scan_ok = (len(imports_scan["violations"]) == 0
+               or imports_scan.get("skipped", False))
     ut_ok = len(ut["violations"]) == 0 or ut.get("skipped", False)
 
     checks: list[dict] = []
@@ -247,6 +295,7 @@ def run_final_quality_gate(
     _add("format", fmt_ok, fmt, {"autofix": fmt.get("autofix")})
     _add("mypy", mypy_ok, mypy)
     _add("mypy-tests-imports", imports_ok, test_imports)
+    _add("vllm-imports", scan_ok, imports_scan)
     _add("ut", ut_ok, ut, {
         # UT now only runs here, so the fix adapter MUST get the transcript
         # and the exact node IDs to narrow the next round with.
@@ -285,7 +334,7 @@ def run_final_quality_gate(
 
     if all_passed:
         ts_print("\n[final_quality_gate] PASSED (format + mypy + "
-                 "tests imports + UT clean)")
+                 "tests imports + vllm imports + UT clean)")
         return True, []
 
     ts_print(f"\n[final_quality_gate] FAILED -> {gate_path}")

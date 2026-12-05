@@ -25,6 +25,7 @@
 """
 
 import inspect
+import json
 import subprocess
 from types import SimpleNamespace
 
@@ -396,6 +397,131 @@ def test_gate_static_runs_once_when_tree_unchanged(monkeypatch, tmp_path):
     assert len(static_calls) == 1
 
 
+# --- adapter-unavailable is not a "no-op" (run 47376794639) ----------------
+#
+# The gate's five fix rounds all failed with HTTP 400 context-limit on the
+# run-long session; the adapter never edited anything, so the run shipped no
+# PR after burning ~90min of reduced statics.  A fatal must stop the loop
+# immediately and be recorded as an environment failure, and a per-step
+# fatal must never be laundered into a no-op commit.
+
+def test_adapter_fatal_fails_step_instead_of_noop(monkeypatch, tmp_path):
+    repo = _init_ascend_repo(tmp_path)
+    f = _pre_ci_flow(monkeypatch, tmp_path, repo)
+    adapter_calls: list[int] = []
+
+    def fake_adapter(payload, session_id=None):
+        adapter_calls.append(1)
+        # ``modified_files`` is the cumulative diff vs HEAD: an earlier step
+        # already dirtied the tree, so it is NON-empty even though this
+        # attempt edited nothing.  Only the unchanged tree sha may decide.
+        return SimpleNamespace(session_id="", is_noop=False, step_summary="",
+                               modified_files=["earlier_step.py"],
+                               fatal_reason="context_limit: too big")
+
+    monkeypatch.setattr(flow_mod, "run_opencode_adapter", fake_adapter)
+    monkeypatch.setattr(f, "_working_tree_diff_sha", lambda path: "sha-same")
+    check_calls: list[int] = []
+
+    def fake_check(*a, **k):
+        check_calls.append(1)
+        return {"all_passed": True, "checks": []}
+
+    monkeypatch.setattr(flow_mod, "run_check", fake_check)
+
+    assert f._ai_analysis() is False
+    assert len(adapter_calls) == 1     # no point re-asking the same request
+    assert check_calls == []           # nothing to verify: no edits happened
+    assert "adapter unavailable" in f.state.test_errors[0]
+
+
+def test_gate_adapter_fatal_stops_without_burning_fix_rounds(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path)
+    f = _make_flow()
+    f.state.vllm_ascend_path = str(tmp_path)
+    f.state.last_step_e2e_passed = True
+    gate = tmp_path / "quality_gate"
+    gate.mkdir()
+    (gate / "quality_gate.json").write_text(json.dumps({
+        "all_passed": False,
+        "failed_checks": ["mypy"],
+        "checks": [{"name": "mypy", "passed": False, "detail": "1 issue",
+                    "violations": ["boom"]}],
+    }), encoding="utf-8")
+    static_calls: list[int] = []
+
+    def fake_static(**kw):
+        static_calls.append(1)
+        return (False, [str(gate / "quality_gate.json")])
+
+    monkeypatch.setattr(flow_mod, "run_final_quality_gate", fake_static)
+    monkeypatch.setattr(f, "_gate_maintainability_review",
+                        lambda d: ([], ""))
+    monkeypatch.setattr(f, "_working_tree_diff_sha", lambda p: "sha-1")
+    fixes: list[int] = []
+
+    def fake_fix(role, logs, gate_dir):
+        fixes.append(1)
+        return SimpleNamespace(fatal_reason="context_limit: 1048568 tokens",
+                               session_id="", modified_files=[], is_noop=True,
+                               step_summary="")
+
+    monkeypatch.setattr(f, "_gate_adapter_fix", fake_fix)
+
+    assert f._final_quality_gate() is False
+    assert len(fixes) == 1          # ONE attempt, not five empty rounds
+    assert static_calls == [1]      # no re-run: the tree never changed
+    data = json.loads((gate / "quality_gate.json").read_text(encoding="utf-8"))
+    assert data["adapter_unavailable"].startswith("context_limit")
+
+
+def test_gate_adapter_fatal_after_edits_is_still_a_fix(monkeypatch, tmp_path):
+    # An adapter that edited files BEFORE the API rejection did work; that
+    # tree must be re-verified normally instead of being reported "unavailable".
+    monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path)
+    f = _make_flow()
+    f.state.vllm_ascend_path = str(tmp_path)
+    f.state.last_step_e2e_passed = True
+    gate = tmp_path / "quality_gate"
+    gate.mkdir()
+    (gate / "quality_gate.json").write_text(json.dumps({
+        "all_passed": False,
+        "failed_checks": ["mypy"],
+        "checks": [{"name": "mypy", "passed": False, "detail": "1 issue",
+                    "violations": ["boom"]}],
+    }), encoding="utf-8")
+    counter = {"n": 0}
+
+    def changing_sha(path):
+        # Every read returns a NEW sha: the fake adapter "edited the tree"
+        # before the API rejection, so statics must re-run and the round
+        # must count normally (no "unavailable" shortcut).
+        counter["n"] += 1
+        return f"sha-{counter['n']}"
+
+    def fake_static(**kw):
+        return (False, [str(gate / "quality_gate.json")])
+
+    monkeypatch.setattr(flow_mod, "run_final_quality_gate", fake_static)
+    monkeypatch.setattr(f, "_gate_maintainability_review", lambda d: ([], ""))
+    monkeypatch.setattr(f, "_working_tree_diff_sha", changing_sha)
+    fixes: list[int] = []
+
+    def fake_fix(role, logs, gate_dir):
+        fixes.append(1)
+        return SimpleNamespace(fatal_reason="fatal_api: boom", session_id="",
+                               modified_files=["a.py"], is_noop=False,
+                               step_summary="")
+
+    monkeypatch.setattr(f, "_gate_adapter_fix", fake_fix)
+
+    assert f._final_quality_gate() is False
+    assert len(fixes) == 5          # normal budget, the tree kept changing
+    data = json.loads((gate / "quality_gate.json").read_text(encoding="utf-8"))
+    assert "adapter_unavailable" not in data
+
+
 def _init_ascend_repo(tmp_path):
     repo = tmp_path / "ascend"
     repo.mkdir()
@@ -455,7 +581,9 @@ def test_pre_ci_zero_progress_skips_redundant_pre_ci(monkeypatch, tmp_path):
     monkeypatch.setattr(flow_mod, "run_check", fake_check)
 
     assert f._ai_analysis() is False
-    assert len(adapter_calls) == 3
+    # initial adapter call + one per tolerated identical retry; the guard
+    # abandons the step on the _MAX_PRE_CI_SAME_TREE_ROUNDS-th identical tree.
+    assert len(adapter_calls) == flow_mod._MAX_PRE_CI_SAME_TREE_ROUNDS + 1
     assert len(check_calls) == 1  # attempts 2/3 skipped the redundant pre_ci
     warn = (tmp_path / "ws" / "steps" / "step-1"
             / "zero-progress-pre-ci-warning.txt")

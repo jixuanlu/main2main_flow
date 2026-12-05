@@ -23,15 +23,16 @@ Both repos must be real git checkouts (or HTTPS URLs that will be cloned into `w
   - `adapter/SKILL.md` + `adapter/reference/` — adapt and fix modes (MCP is PRIMARY, grep is FALLBACK)
   - `adapter-qa/SKILL.md` + `adapter-qa/reference/` — independent reviewer
   - `description-fill/SKILL.md` — read-only analysis for PR-description file attribution
-- `main2main_flow/scripts/agent/opencode_adapter.py` — spawns `opencode run --format json --dangerously-skip-permissions`, streams JSONL, 30 min total / 5 min stale timeouts, supports `--session` for persistent sessions.
+- `main2main_flow/scripts/agent/opencode_adapter.py` — spawns `opencode run --format json --dangerously-skip-permissions`, streams JSONL, 30 min total / 5 min stale timeouts, supports `--session` for persistent sessions. Two API-rejection rules (run 47376794639: the run-long session hit 1,048,568 tokens, 24 identical HTTP 400s across the gate's 5 fix rounds, zero edits, no PR): a `context_limit` 400 drops the session and retries **once** with the base prompt (`_MAX_SESSION_RESETS = 1`), any other non-retryable 4xx stops immediately, and both set `AdaptResult.fatal_reason` ("the adapter never ran") which callers must never read as a no-op. Inlined `error_logs` are head/tail capped at `_ERROR_INLINE_TOTAL_LIMIT` (60k chars) while the files on disk stay complete for `submit_gate_lesson`.
 - `main2main_flow/scripts/utils/` — deterministic helpers and shared utilities:
   - `utils.py` — filename constants, git helpers, `ts_print`
   - `ci_config_guard.py` — CI-config write guard (run 35513059821: the adapter "fixed" failing UT by editing a nightly workflow yaml; GitHub rejected the push 6/6 on PAT workflow scope). Whitelist policy (2026-09-21): under `.github/` only `vllm-main-verified.commit` and `vllm-release-tag.commit` may change — everything else (workflows, composite actions, CODEOWNERS, templates) is guarded, deliberately broader than GitHub's own workflow-scope check. Three mechanical layers: brackets every opencode adapter session with a snapshot/restore so a CI-config cheat can't be verified green, strips the dir at both squash chokepoints, and the push preflight aborts loudly on a committed one
   - `detect_commits.py`, `plan_steps.py` — commit detection and planning (impact routing via vllm-report MCP `get_commit_impact_batch`)
   - `commit_ref.py` — replace the pinned verified-commit SHA across tracked vllm-ascend files
-  - `pre_ci_check.py` — per-step: version strings, temp files, format, broken imports (module + symbol against BOTH vllm trees: main + pinned release worktree), maintainability; mypy (main 3.10/3.11/3.12 + release 3.10) and CPU-UT are recorded as `skipped`/`deferred` unless `MAIN2MAIN_PRE_CI_STATICS=1`; a missing release worktree emits a skipped `release_lane` entry instead of failing
-  - `final_quality_gate.py` — push-time gate and, by default, the ONLY mypy/CPU-UT executor: format + mypy (both vllm trees) + CPU-UT (`ut_check.py`, main batch + release batch with `VLLM_VERSION=<tag>`, known-failure baseline allowlist; fake npu-smi). Accepts a reduced `scope` (failed checks only, UT narrowed to `failed_nodes`) followed by a mandatory full confirmation round; `harness_error`-only failures stop the fix loop
-  - `release_ut_baseline.json` — CPU-UT node IDs known to fail on the release lane independent of the current adaptation (never block; `MAIN2MAIN_RELEASE_UT_BASELINE=0` shows all)
+  - `pre_ci_check.py` — per-step: version strings, temp files, format, broken imports (whole-tree module existence under `vllm_ascend/` + symbol checks against BOTH vllm trees: main + pinned release worktree; `MAIN2MAIN_BROKEN_IMPORTS_FULL=0` reverts to diff-only), maintainability; mypy (main 3.10/3.11/3.12 + release 3.10) and CPU-UT are recorded as `skipped`/`deferred` unless `MAIN2MAIN_PRE_CI_STATICS=1`; a missing release worktree emits a skipped `release_lane` entry instead of failing. mypy ignores `[import-untyped]`/`[import-not-found]` for the runtime-only extensions listed in `mypy_env_baseline.json` (`acl`, `hixl`, `vllm_ascend.vllm_ascend_C`) and says so in the detail — a missing `vllm.*` module always blocks (`MAIN2MAIN_MYPY_ENV_BASELINE=0` shows all)
+  - `final_quality_gate.py` — push-time gate and, by default, the ONLY mypy/CPU-UT executor: format + mypy (both vllm trees) + `mypy-tests-imports` + `vllm-imports` (whole-tree `from vllm.X` module existence; always runs, even in a reduced round, because an upstream deletion lands on an UNCHANGED ascend file — run 47376794639) + CPU-UT (`ut_check.py`, main batch + release batch with `VLLM_VERSION=<tag>`, known-failure baseline allowlist; fake npu-smi). Accepts a reduced `scope` (failed checks only, UT narrowed to `failed_nodes`) followed by a mandatory full confirmation round; `harness_error`-only failures stop the fix loop. Fix rounds use a FRESH opencode session (`session_id=""`) and never inherit the run-long session; a `fatal_reason` adapter with an unchanged tree writes `adapter_unavailable` into `quality_gate.json` and stops instead of burning the remaining rounds on the same rejection
+  - `release_ut_baseline.json` — CPU-UT node IDs known to fail on the release lane independent of the current adaptation (never block; `MAIN2MAIN_RELEASE_UT_BASELINE=0` shows all). The per-run main-lane snapshot (`base_ut_failures.json`) does not cover the release batch, so release-only shapes (e.g. the engram `MagicMock` dtype cases from run 47376794639) belong here
+  - `mypy_env_baseline.json` — environment-shaped mypy noise allowlist (module names + the two import codes); consumed by `pre_ci_check._load_mypy_env_baseline` on every lane
   - `run_tests.py` — e2e test runner with two schedulers: `rolling` (default) dispatches a suite the moment enough cards are free and re-dispatches on every completion — no round barrier for idle cards to wait behind; dispatch priority is LPT (more cards, then longer estimate, first), or the caller's order under `preserve_order=True`. `rounds` is the legacy batch scheduler (`MAIN2MAIN_TEST_SCHEDULER=rounds` restores it). Device-overriding tests get an exclusive reserved window (their hardcoded physical 0..N-1); pair alignment still applies
   - `extended_e2e.py` — gate main-e2e case selection: the fixed curated `extended_e2e` policy key (runtime guards against allowlist drift/upstream skip_tests/`_310p` suites/missing files), the `MODE=full` tree-scan resolver (`tests/e2e/pull_request/**/test_*.py` minus `skip_tests`/fixed-set/`_310p`/blocklist), and import-closure tiering + estimated-time ordering
   - `push_to_github.py` — push branch + create PR + add labels
@@ -80,6 +81,15 @@ Inside `_ai_analysis`, the attempt loop (up to 3×):
 2. `run_check` — per-step pre-CI: version_strings, temp_files, broken_imports, format, maintainability. mypy + CPU-UT are **deferred to the final quality gate** (`MAIN2MAIN_PRE_CI_STATICS=0`, default since 2026-12-03) and recorded as `skipped` with `deferred: true`; `=1` restores the per-attempt statics
 3. **adapter-qa** — independent AI review (separate opencode session, no generator context)
 4. All pass → break. Any fail → retry with **adapter-fix** (role=adapter-fix, with error_logs inlined).
+
+A per-step adapter `fatal_reason` with an UNCHANGED tree sha fails the
+step immediately (`self.state.test_errors = ["adapter unavailable ..."]`)
+instead of flowing into the `is_noop` path.  The guard compares the tree
+sha before/after the call rather than `modified_files`, because that list
+is the CUMULATIVE diff vs HEAD — after an earlier step it is non-empty
+even when this attempt wrote nothing.  Without the guard, a dead session
+launders into an 18-no-op-step run whose real break (the deleted
+`minimax_linear_attn` import) is never seen (run 47376794639).
 
 **Why the statics moved** (run 47029546736: 0/4 steps, no PR): every
 attempt paid a full 27k-test CPU batch plus three mypy versions
@@ -134,6 +144,28 @@ with `VLLM_VERSION=<tag>` (release-lane failures matching
 `release_ut_baseline.json` never block); a reduced round only re-runs the
 release batch when the release lane produced the failure.
 `MAIN2MAIN_UT_GATE=0` disables UT in the gate.
+
+The gate also runs `vllm-imports` on EVERY round (reduced included): a
+whole-tree existence scan of every `from vllm.X` import under
+`vllm_ascend/`.  It exists because the diff-only per-step check cannot see
+an upstream module deletion that lands on an UNCHANGED ascend file — run
+47376794639's target vllm commit removed
+`vllm.model_executor.layers.mamba.linear.minimax_linear_attn` while
+`vllm_ascend/ops/bailing_moe_linear_attn.py` still imported it; 18 no-op
+steps each verified "no diff to check" and the break only surfaced as a
+CPU-UT collection crash inside this gate.  Scan-only entries never inject
+a diff into an unchanged file (no auto-fix, no release-symbol audit), and
+the kickoff `base_broken_imports.json` snapshot exempts pre-existing ones.
+
+Gate fix rounds always open a FRESH opencode session (`session_id=""`):
+the run-long session is what 400'd 24 times in run 47376794639, and a
+gate round costs ~15-19 min of reduced statics, so reusing history is
+never worth it.  When the adapter reports `fatal_reason` (context limit /
+non-retryable API rejection) AND the tree sha did not move, the gate
+writes `adapter_unavailable` into `quality_gate.json` and stops
+immediately — the remaining rounds would buy the same rejection, not a
+fix.  An adapter that edited files BEFORE the rejection still counts as a
+real round and is re-verified normally.
 
 After the main-lane e2e is green, the gate also runs a release-tag e2e
 SMOKE (8 nodes from `test_policy.json` `release_smoke`, ~12min): run_tests
@@ -256,6 +288,8 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | `0` skips the full certification pass after a green REDUCED gate fix round (default: `1`; skipping it accepts that the un-rerun checks are unverified). |
 | `MAIN2MAIN_RELEASE_GATE` | `0` skips all release-lane validation: no release worktree use in pre_ci/gate (default: `1`; the worktree is still built). |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | `0` disables the `release_ut_baseline.json` allowlist — release-lane UT failures then block (default: `1`). |
+| `MAIN2MAIN_BROKEN_IMPORTS_FULL` | `0` reverts the broken-import check to diff-only (default: `1` — every `from vllm.X` under `vllm_ascend/` is existence-checked, so an upstream deletion on an unchanged file is caught). |
+| `MAIN2MAIN_MYPY_ENV_BASELINE` | `0` disables the `mypy_env_baseline.json` allowlist (default: `1` — `[import-untyped]`/`[import-not-found]` for `acl`, `hixl`, `vllm_ascend.vllm_ascend_C` are reported but never block). |
 | `MAIN2MAIN_RUN_TESTS_REMOTE` | Run tests on a remote host via SSH (`user@host` or `env`). |
 | `MAIN2MAIN_REMOTE_HOST`, `MAIN2MAIN_REMOTE_CONTAINER` | SSH host and container for remote e2e tests. |
 | `MAIN2MAIN_PR_WATCH` | `0` disables the post-push PR CI closed loop (default: `1`). |

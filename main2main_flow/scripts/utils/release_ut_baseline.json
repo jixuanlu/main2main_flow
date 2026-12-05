@@ -1,3 +1,9 @@
 {
-  "excluded": []
+  "excluded": [
+    "tests/ut/models/test_engram_shared_rdma.py::test_packed_dequant_preserves_signed_codes_and_scales[F8_E4M3-F32-288]",
+    "tests/ut/models/test_engram_shared_rdma.py::test_packed_dequant_preserves_signed_codes_and_scales[F8_E4M3-F8_E8M0-264]",
+    "tests/ut/models/test_engram_shared_rdma.py::test_packed_dequant_preserves_signed_codes_and_scales[I8-F32-288]",
+    "tests/ut/models/test_engram_shared_rdma.py::test_packed_dequant_preserves_signed_codes_and_scales[I8-F8_E8M0-264]"
+  ],
+  "note": "Release-lane-only failures (MagicMock leaked into a torch dtype comparison; run 47376794639). The same nodes are in the per-run main-lane base snapshot, which never covered the release batch."
 }

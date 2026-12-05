@@ -8,6 +8,7 @@ The wall cap stays at its 60min
 runaway-backstop value; what this file pins is that a kill never triggers
 a retry (the mechanism that actually made the system unusable).
 """
+import json
 import subprocess
 
 from main2main_flow.scripts.agent import opencode_adapter as oa
@@ -75,3 +76,95 @@ def test_stale_timeout_still_continues(monkeypatch, tmp_path):
     monkeypatch.setattr(oa, "_run_once", fake_run_once)
     oa.run_opencode_adapter(_inputs(tmp_path, repo))
     assert len(calls) == 2
+
+
+# --- provider rejections (run 47376794639) ---------------------------------
+#
+# The gate's five fix rounds all died with HTTP 400 "Input exceeds the
+# context limit (1048568 tokens)" on the run-long shared session.  Each
+# rejection was then retried three times with a continue prompt, so every
+# round burned ~19min of reduced statics for zero edits and the run shipped
+# no PR.  These pins: a context-limit rejection drops the session and
+# retries ONCE fresh; any non-retryable error is final; the caller is told
+# via ``fatal_reason`` so it never reads this as a no-op.
+
+def test_context_limit_resets_session_once_then_succeeds(monkeypatch, tmp_path):
+    repo = _init_repo(tmp_path)
+    sessions: list[str | None] = []
+
+    def fake_run_once(prompt, log_path, raw_path, stderr_path,
+                      session_id=None, model=None):
+        sessions.append(session_id)
+        if len(sessions) == 1:
+            return (["error-event"], "context_limit", "sess-old", 1,
+                    {"message": "Input exceeds the context limit "
+                                "(1048568 tokens).", "retryable": False,
+                     "status_code": 400})
+        return (["json-event"], None, "sess-new", 0, None)
+
+    monkeypatch.setattr(oa, "_run_once", fake_run_once)
+    result = oa.run_opencode_adapter(_inputs(tmp_path, repo),
+                                     session_id="sess-old")
+
+    assert sessions == ["sess-old", ""]  # the second call opens a FRESH session
+    assert len(sessions) == 2              # exactly one reset, no stale retries
+    assert result.session_id == "sess-new"
+    assert result.fatal_reason == ""
+
+
+def test_non_retryable_api_error_is_final(monkeypatch, tmp_path):
+    repo = _init_repo(tmp_path)
+    calls: list[int] = []
+
+    def fake_run_once(prompt, log_path, raw_path, stderr_path,
+                      session_id=None, model=None):
+        calls.append(1)
+        return (["error-event"], "fatal_api", "sess-1", 1,
+                {"message": "Unauthorized", "retryable": False,
+                 "status_code": 401})
+
+    monkeypatch.setattr(oa, "_run_once", fake_run_once)
+    result = oa.run_opencode_adapter(_inputs(tmp_path, repo))
+
+    assert len(calls) == 1  # no continue-prompt retries on a dead request
+    assert result.fatal_reason.startswith("fatal_api:")
+    assert "Unauthorized" in result.fatal_reason
+    assert result.is_noop is True
+
+
+def test_context_limit_after_reset_reports_fatal_and_drops_session(
+        monkeypatch, tmp_path):
+    repo = _init_repo(tmp_path)
+    calls: list[int] = []
+
+    def fake_run_once(prompt, log_path, raw_path, stderr_path,
+                      session_id=None, model=None):
+        calls.append(1)
+        return (["error-event"], "context_limit", f"sess-{len(calls)}", 1,
+                {"message": "Input exceeds the context limit (900000 tokens).",
+                 "retryable": False, "status_code": 400})
+
+    monkeypatch.setattr(oa, "_run_once", fake_run_once)
+    result = oa.run_opencode_adapter(_inputs(tmp_path, repo),
+                                     session_id="sess-old")
+
+    assert len(calls) == 2                       # one reset, then give up
+    assert result.fatal_reason.startswith("context_limit:")
+    assert result.session_id == ""               # poisoned session not reused
+
+
+def test_error_logs_inline_is_capped(tmp_path):
+    repo = _init_repo(tmp_path)
+    logs = []
+    for i in range(4):
+        path = tmp_path / f"err-{i}.log"
+        path.write_text("y" * 30000, encoding="utf-8")
+        logs.append(str(path))
+    inputs = _inputs(tmp_path, repo)
+    inputs["error_logs"] = json.dumps(logs)
+
+    prompt, _refs = oa._build_prompt(inputs)
+
+    assert "chars of error logs" in prompt
+    # SKILL.md + capped logs; unbounded inlining would be ~120k chars here.
+    assert len(prompt) < oa._ERROR_INLINE_TOTAL_LIMIT + 60000

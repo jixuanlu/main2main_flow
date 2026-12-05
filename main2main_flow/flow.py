@@ -1813,14 +1813,22 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 if shape_issues and shape_reviews_left > 0 and shape_report:
                     ts_print("\n[final_quality_gate] maintainability rework "
                              "round: shape findings -> adapter-fix")
-                    self._gate_adapter_fix("adapter-fix", [shape_report],
-                                           gate_dir)
-                    fixes_applied = True
+                    adapt = self._gate_adapter_fix("adapter-fix",
+                                                   [shape_report], gate_dir)
                     # The shape fix edited an unrelated slice of the tree;
                     # a reduced static scope derived from the previous
                     # failure set no longer describes what needs re-checking.
                     gate_scope = None
-                    continue
+                    if getattr(adapt, "fatal_reason", ""):
+                        # The rework never ran — record it and let the
+                        # statics below decide; looping would just repeat
+                        # the same rejected request.
+                        self._record_gate_adapter_unavailable(
+                            gate_dir, adapt.fatal_reason)
+                        shape_reviews_left = 0
+                    else:
+                        fixes_applied = True
+                        continue
                 if shape_issues:
                     self.state.style_risks.extend(
                         f"gate: {issue}" for issue in shape_issues)
@@ -1855,10 +1863,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  "unreadable gate report) — not entering "
                                  "adapter-fix rounds")
                         break
-                    fix_rounds_left -= 1
-                    gate_scope = next_scope
+                    attempt_no = 6 - fix_rounds_left
                     ts_print(f"\n[final_quality_gate] fix attempt "
-                             f"{5 - fix_rounds_left}/5: FAILED -> adapter-fix "
+                             f"{attempt_no}/5: FAILED -> adapter-fix "
                              f"(next round re-runs: "
                              f"{', '.join(next_scope.get('checks', []))}"
                              + (f", {len(next_scope.get('ut_nodes') or [])} "
@@ -1866,8 +1873,20 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                 else "") + ")")
                     role = "adapter-fix"
                     ts_print(f"[final_quality_gate] opencode attempt "
-                             f"{5 - fix_rounds_left}, role={role}")
-                    self._gate_adapter_fix(role, error_logs, gate_dir)
+                             f"{attempt_no}, role={role}")
+                    pre_fix_sha = self._working_tree_diff_sha(ascend_path)
+                    adapt = self._gate_adapter_fix(role, error_logs, gate_dir)
+                    # Only a fatal whose tree did not move is "never ran"; an
+                    # adapter that edited files before the API rejection did
+                    # work, and that work must be re-verified normally.
+                    if (getattr(adapt, "fatal_reason", "")
+                            and self._working_tree_diff_sha(ascend_path)
+                            == pre_fix_sha):
+                        self._record_gate_adapter_unavailable(
+                            gate_dir, adapt.fatal_reason)
+                        break
+                    fix_rounds_left -= 1
+                    gate_scope = next_scope
                     fixes_applied = True
                     continue
                 if gate_scope is not None:
@@ -2016,19 +2035,27 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         elif fix_rounds_left == 0:
                             break
                         else:
-                            fix_rounds_left -= 1
+                            attempt_no = 6 - fix_rounds_left
                             ts_print(f"\n[final_quality_gate] release smoke fix "
-                                     f"attempt {5 - fix_rounds_left}/5: FAILED "
+                                     f"attempt {attempt_no}/5: FAILED "
                                      f"(own diff) -> adapter-fix")
                             role = "adapter-fix"
                             ts_print(f"[final_quality_gate] opencode attempt "
-                                     f"{5 - fix_rounds_left}, role={role}")
+                                     f"{attempt_no}, role={role}")
                             error_logs = smoke["detail_files"] or [
                                 str(Path(gate_dir)
                                     / "final-quality-gate-release-smoke"
                                     / "tests" / "round-0-result.json")]
-                            self._gate_adapter_fix(role, error_logs, gate_dir)
+                            adapt = self._gate_adapter_fix(role, error_logs,
+                                                           gate_dir)
+                            if (getattr(adapt, "fatal_reason", "")
+                                    and self._working_tree_diff_sha(
+                                        ascend_path) == static_passed_sha):
+                                self._record_gate_adapter_unavailable(
+                                    gate_dir, adapt.fatal_reason)
+                                break
                             fixes_applied = True
+                            fix_rounds_left -= 1
                             continue
 
             if fixes_applied:
@@ -2358,8 +2385,20 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         result_path)
                     error_logs = ([str(detail), str(result_path)]
                                   if detail else [str(result_path)])
-                    self._gate_adapter_fix("adapter-fix", error_logs,
-                                           gate_dir)
+                    adapt = self._gate_adapter_fix("adapter-fix", error_logs,
+                                                   gate_dir)
+                    if getattr(adapt, "fatal_reason", ""):
+                        if (self._working_tree_diff_sha(ascend_path)
+                                == static_passed_sha):
+                            # The adapter never ran and the tree is exactly
+                            # the one the last statics pass verified: another
+                            # round would buy the same 400 again.
+                            self._record_gate_adapter_unavailable(
+                                gate_dir, adapt.fatal_reason)
+                            status = "adapter_unavailable"
+                            break
+                        # It edited files before the API rejection: those
+                        # edits are real work — charge the round and verify.
                     fix_rounds_left -= 1
                     result_out["fix_actions"].append({
                         "round": round_no, "error_logs": error_logs})
@@ -2381,8 +2420,16 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         # verification re-check (the gate's rule: a fix
                         # that never gets re-checked is indistinguishable
                         # from failure).
-                        self._gate_adapter_fix("adapter-fix", static_logs,
-                                               gate_dir)
+                        pre_fix_sha = self._working_tree_diff_sha(ascend_path)
+                        adapt = self._gate_adapter_fix("adapter-fix",
+                                                       static_logs, gate_dir)
+                        if getattr(adapt, "fatal_reason", ""):
+                            if (self._working_tree_diff_sha(ascend_path)
+                                    == pre_fix_sha):
+                                self._record_gate_adapter_unavailable(
+                                    gate_dir, adapt.fatal_reason)
+                                status = "adapter_unavailable"
+                                break
                         fix_rounds_left -= 1
                         result_out["fix_actions"].append({
                             "round": round_no, "static_fix": True,
@@ -2526,13 +2573,22 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         return test_passed
 
     def _gate_adapter_fix(self, role: str, error_logs: list[str],
-                          gate_dir: Path) -> None:
+                          gate_dir: Path) -> AdaptResult:
         """Run one opencode adapter fix round for a gate failure.
 
         Shared by the static (format/mypy/UT) path and the release-smoke
-        own-diff path — same payload contract, same session bookkeeping.
+        own-diff path — same payload contract.
+
+        Always a FRESH session (``session_id=""``): the per-step adapter
+        sessions are long-lived (one per run, ~20 steps of prompts + tool
+        output) and by gate time they routinely exceed the provider's
+        context limit.  Run 47376794639's five gate fix rounds all died on
+        HTTP 400 "Input exceeds the context limit (1048568 tokens)" against
+        the shared session and burned the entire budget without a single
+        edit.  The gate prompt carries the failing logs, so it needs no
+        inherited conversation.
         """
-        adapt_result = run_opencode_adapter({
+        return run_opencode_adapter({
             "step_id": "final-quality-gate",
             "previous_step_id": "",
             "previous_step_summary_path": "",
@@ -2560,9 +2616,34 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "section below).  Call tool_get_adaptation_lessons to find "
                 "prior lessons matching these failures before fixing."
             ),
-        }, session_id=self.state.session_id)
-        if adapt_result.session_id:
-            self.state.session_id = adapt_result.session_id
+        }, session_id="")
+
+    def _record_gate_adapter_unavailable(self, gate_dir: Path,
+                                        reason: str) -> None:
+        """Mark the gate report when the adapter never got to run.
+
+        A context-limit / non-retryable API rejection is an ENVIRONMENT
+        failure: the gate must say "not verified", not pretend the adapter
+        tried to repair the code.  Recording it in ``quality_gate.json``
+        keeps the run summary and the PR-less final status honest.
+        """
+        gate_path = Path(gate_dir) / "quality_gate.json"
+        data: dict = {}
+        try:
+            data = json.loads(gate_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+        data["adapter_unavailable"] = reason
+        try:
+            gate_path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+        except OSError:
+            pass
+        ts_print(f"::error::[final_quality_gate] adapter unavailable "
+                 f"({reason}) — the gate is NOT verified and the fix rounds "
+                 f"are stopped; this is an environment failure, not a code "
+                 f"failure")
 
     def _release_raw_tag(self) -> str:
         """Raw tag (e.g. v0.28.0) the release worktree was created from.
@@ -2969,6 +3050,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         encoding="utf-8")
                     error_logs = list(error_logs) + [str(fix_ctx)]
             ts_print(f"[ai_analysis] {step_id}: opencode attempt {attempt}, role={role}")
+            # Tree sha before the call: ``modified_files`` is the CUMULATIVE
+            # diff vs HEAD, so on a retry after an earlier step it is
+            # non-empty even when this attempt edited nothing.  Only a
+            # before/after sha tells "the adapter never ran" from "it ran
+            # and changed nothing".
+            tree_sha_before = self._working_tree_diff_sha(ascend_path)
             adapt_result = run_opencode_adapter({
                 "step_id": step_id,
                 "previous_step_id": previous_step_id,
@@ -2992,6 +3079,25 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             }, session_id=self.state.session_id)
             if adapt_result.session_id:
                 self.state.session_id = adapt_result.session_id
+
+            fatal = getattr(adapt_result, "fatal_reason", "")
+            if fatal and (not adapt_result.modified_files
+                          or self._working_tree_diff_sha(ascend_path)
+                          == tree_sha_before):
+                # The adapter never ran (context limit / non-retryable API
+                # rejection).  Never launder that into a no-op step: an
+                # unchanged tree here means "nothing was attempted", not
+                # "nothing to adapt" — run 47376794639 shipped 18 no-op
+                # steps on top of dead sessions.  Fail the step so the retry
+                # (fresh session: run_opencode_adapter already dropped it)
+                # either works or the run stops honestly.
+                ts_print(f"[ai_analysis] {step_id}: adapter unavailable "
+                         f"({fatal}) — failing the step instead of treating "
+                         f"it as a no-op")
+                self.state.test_errors = [
+                    f"adapter unavailable (environment failure, not a code "
+                    f"failure): {fatal}"]
+                return False
 
             # E2E test cases are frozen: any adapter edit under tests/e2e/
             # is reverted immediately and voids the attempt.  The warning is

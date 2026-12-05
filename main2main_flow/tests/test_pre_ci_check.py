@@ -116,8 +116,9 @@ def test_run_check_release_path_threaded_to_mypy_and_imports(
         seen["mypy"] = (vllm_arg, release_arg)
         return {"violations": [], "detail": "mypy clean"}
 
-    def fake_imports(repo_arg, vllm_arg, release_arg=None):
+    def fake_imports(repo_arg, vllm_arg, release_arg=None, **kwargs):
         seen["imports"] = (vllm_arg, release_arg)
+        seen["imports_scan_all"] = kwargs.get("scan_all")
         return {"violations": []}
 
     monkeypatch.setattr(pre_ci_check, "_check_mypy", fake_mypy)
@@ -607,6 +608,88 @@ def test_check_mypy_filter_sigs_fatal_exit_is_not_clean(
     assert result["violations"] == ["mypy: error: Cannot read mypy.ini"]
 
 
+# --- environment-shaped mypy noise (run 47376794639) -----------------------
+#
+# The gate's lint venv runs with --system-site-packages, so it sees the NPU
+# runtime's untyped extensions (acl, hixl) and the tree's unbuilt C
+# extension.  CI's lint image installs none of them, so those four
+# [import-untyped] lines resolved green there — yet they were 4 of the 44
+# gate issues that consumed fix rounds.  Only these exact modules and only
+# these two codes may be ignored; a missing `vllm.*` module is always real.
+
+def _env_noise_mypy_repo(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAIN2MAIN_BASE_MYPY_BASELINE", "0")
+    return _mypy_repo(tmp_path)
+
+
+def test_check_mypy_ignores_untyped_runtime_extensions(monkeypatch,
+                                                       tmp_path) -> None:
+    repo, vllm = _env_noise_mypy_repo(monkeypatch, tmp_path)
+    out = (
+        'vllm_ascend/distributed/eplb/eplb_communicator.py:55: error: '
+        'Skipping analyzing "hixl": module is installed, but missing library '
+        'stubs or py.typed marker  [import-untyped]\n'
+        'vllm_ascend/distributed/expert_transfer/expert_weight_transfer.py:32: '
+        'error: Skipping analyzing "acl": module is installed, but missing '
+        'library stubs or py.typed marker  [import-untyped]\n'
+        'vllm_ascend/csrc.py:2: error: Cannot find implementation or library '
+        'stub for module named "vllm_ascend.vllm_ascend_C"  '
+        '[import-not-found]\n'
+        'vllm_ascend/core.py:9: error: Cannot find implementation or library '
+        'stub for module named "vllm.model_executor.gone"  '
+        '[import-not-found]\n'
+        'vllm_ascend/core.py:12: error: Need more than 2 values to unpack '
+        '(3 expected)  [misc]')
+    _install_fake_mypy(monkeypatch, [(out, 1)])
+
+    result = pre_ci_check._check_mypy(repo, vllm, fresh_cache=True,
+                                      python_versions=("3.10",))
+
+    # The vllm.* module and the real type error stay; the three runtime
+    # extension lines are ignored and counted in the detail.
+    assert len(result["violations"]) == 2
+    assert any("vllm.model_executor.gone" in v for v in result["violations"])
+    assert any("unpack" in v for v in result["violations"])
+    assert not any('"acl"' in v or '"hixl"' in v
+                   or "vllm_ascend.vllm_ascend_C" in v
+                   for v in result["violations"])
+    assert "3 environment-shaped error(s) ignored" in result["detail"]
+    assert result["harness_error"] is False
+
+
+def test_check_mypy_env_baseline_can_be_disabled(monkeypatch, tmp_path) -> None:
+    repo, vllm = _env_noise_mypy_repo(monkeypatch, tmp_path)
+    monkeypatch.setenv("MAIN2MAIN_MYPY_ENV_BASELINE", "0")
+    line = ('vllm_ascend/patch/x.py:1: error: Skipping analyzing "hixl": '
+            'module is installed, but missing library stubs or py.typed '
+            'marker  [import-untyped]')
+    _install_fake_mypy(monkeypatch, [(line, 1)])
+
+    result = pre_ci_check._check_mypy(repo, vllm, fresh_cache=True,
+                                      python_versions=("3.10",))
+
+    assert result["violations"] == [line]
+
+
+def test_check_mypy_env_noise_ignored_in_tests_import_audit(
+        monkeypatch, tmp_path) -> None:
+    # The whole-tree tests audit shares the same runner venv, so it must
+    # apply the same allowlist — only a missing vllm module may block.
+    repo, vllm = _env_noise_mypy_repo(monkeypatch, tmp_path)
+    out = ('tests/ut/a.py:3: error: Skipping analyzing "acl": module is '
+           'installed, but missing library stubs or py.typed marker  '
+           '[import-untyped]')
+    _install_fake_mypy(monkeypatch, [(out, 1)])
+
+    result = pre_ci_check._check_mypy(
+        repo, vllm, fresh_cache=True, targets=("tests",),
+        filter_sigs=fqg._VLLM_MISSING_MODULE_SIGS,
+        python_versions=("3.10",))
+
+    assert result["violations"] == []
+    assert "environment-shaped error(s) ignored" in result["detail"]
+
+
 # --- final gate wiring -----------------------------------------------------
 
 def test_final_gate_runs_fresh_mypy_and_tests_import_audit(
@@ -639,7 +722,7 @@ def test_final_gate_runs_fresh_mypy_and_tests_import_audit(
     gate = json.loads((tmp_path / "quality_gate.json").read_text(
         encoding="utf-8"))
     assert [c["name"] for c in gate["checks"]] == [
-        "format", "mypy", "mypy-tests-imports", "ut"]
+        "format", "mypy", "mypy-tests-imports", "vllm-imports", "ut"]
 
 
 def test_final_gate_fails_on_missing_vllm_import_in_tests(
@@ -672,6 +755,116 @@ def test_final_gate_fails_on_missing_vllm_import_in_tests(
     bad = next(c for c in gate["checks"] if c["name"] == "mypy-tests-imports")
     assert bad["passed"] is False
     assert bad["violations"] == [violation]
+
+
+# --- whole-tree import scan (run 47376794639) ------------------------------
+#
+# An upstream module deletion that lands on an UNCHANGED vllm_ascend file is
+# invisible to the diff-only check: `minimax_linear_attn` disappeared from
+# vllm while bailing_moe_linear_attn.py kept importing it, 18 no-op steps
+# each verified "no diff to check", and the import only surfaced as a UT
+# collection crash in the push-time gate.
+
+def _write_ascend_imports(repo: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True,
+                   capture_output=True, text=True)
+    subprocess.run(["git", "commit", "-q", "-m", "imports"], cwd=str(repo),
+                   check=True, capture_output=True, text=True)
+
+
+def test_broken_imports_full_scan_catches_unchanged_file(
+        monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MAIN2MAIN_BASE_IMPORT_BASELINE", "0")
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    _write_ascend_imports(repo, {
+        "vllm_ascend/ops/linear_attn.py": (
+            "from vllm.model_executor.layers.mamba.linear."
+            "minimax_linear_attn import MiniMaxLinearAttn  "
+            "# type: ignore[import-not-found]\n"),
+        "vllm_ascend/ops/present.py": (
+            "from vllm.model_executor.layers.mamba.linear.present import Ok\n"),
+    })
+    vllm = tmp_path / "vllm"
+    (vllm / "vllm" / "model_executor" / "layers" / "mamba"
+     / "linear").mkdir(parents=True)
+    (vllm / "vllm" / "model_executor" / "layers" / "mamba" / "linear"
+     / "present.py").write_text("class Ok: ...\n", encoding="utf-8")
+
+    diff_only = pre_ci_check._check_broken_imports(repo, vllm)
+    assert diff_only["violations"] == []  # unchanged file -> invisible
+
+    full = pre_ci_check._check_broken_imports(repo, vllm, scan_all=True)
+    assert len(full["violations"]) == 1
+    text = full["violations"][0]
+    assert "vllm_ascend/ops/linear_attn.py" in text
+    assert "minimax_linear_attn" in text
+    # A silenced import still crashes at import time — say so.
+    assert "silenced by a type: ignore" in text
+    # The resolvable import in the second file is not reported.
+    assert "present.py" not in text
+
+
+def test_broken_imports_scan_does_not_touch_unchanged_files(
+        monkeypatch, tmp_path: Path) -> None:
+    """Scan findings never inject a diff into an unmodified file."""
+    monkeypatch.setenv("MAIN2MAIN_BASE_IMPORT_BASELINE", "0")
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    guarded = ("if not vllm_version_is(\"0.34.0\"):\n"
+               "    from vllm.model_executor.gone import Thing\n")
+    _write_ascend_imports(repo, {"vllm_ascend/ops/gone.py": guarded})
+    vllm = tmp_path / "vllm"
+    (vllm / "vllm").mkdir(parents=True)
+    before = (repo / "vllm_ascend" / "ops" / "gone.py").read_text(
+        encoding="utf-8")
+
+    result = pre_ci_check._check_broken_imports(repo, vllm, scan_all=True)
+
+    assert result["violations"]
+    assert (repo / "vllm_ascend" / "ops" / "gone.py").read_text(
+        encoding="utf-8") == before
+
+
+def test_final_gate_fails_on_unchanged_broken_import(
+        monkeypatch, tmp_path: Path) -> None:
+    """The gate's own check must see the deletion, not just UT's crash."""
+    monkeypatch.setenv("MAIN2MAIN_BASE_IMPORT_BASELINE", "0")
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    _write_ascend_imports(repo, {
+        "vllm_ascend/ops/linear_attn.py": (
+            "from vllm.model_executor.layers.mamba.linear."
+            "minimax_linear_attn import MiniMaxLinearAttn\n"),
+    })
+    vllm = tmp_path / "vllm"
+    (vllm / "vllm").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        fqg, "_check_format",
+        lambda r, **kw: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_mypy",
+                        lambda *a, **k: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_ut",
+                        lambda *a, **k: {"violations": [], "detail": "clean"})
+
+    gate = tmp_path / "gate"
+    passed, errs = run_final_quality_gate(repo, vllm, gate)
+
+    assert not passed
+    result = json.loads((gate / "quality_gate.json").read_text(
+        encoding="utf-8"))
+    bad = next(c for c in result["checks"] if c["name"] == "vllm-imports")
+    assert bad["passed"] is False
+    assert any("minimax_linear_attn" in v for v in bad["violations"])
+    # The adapter round gets the scope that names the failing check.
+    assert fqg.failed_scope_from(gate / "quality_gate.json")["checks"] == [
+        "vllm-imports"]
+    assert str(gate / "quality_gate.json") in errs
 
 
 def test_check_format_timeout_is_not_retried(monkeypatch,
