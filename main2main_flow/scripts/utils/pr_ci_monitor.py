@@ -79,6 +79,19 @@ _MYPY_ERROR_RE = re.compile(r"\.py:\d+: error:")
 # stays on disk untouched for the adapter.
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
+# `gh run view --job <id> --log` prefixes every line with
+# "<job>\t<step>\t<timestamp> <message>" (cli/cli#13687: "the log lines you
+# see are meant to be tab-separated: <job-name>\t<step-name>\t<rest>"), while
+# the log API and the web export print the bare timestamp.  Every
+# line-anchored parser below therefore never fired on a gh-downloaded log: PR
+# 24841's 15.5 MB cpu-ut job log carried all three FAILED lines and still
+# yielded zero targets.  The prefix is dropped only when a timestamp is
+# present, so plain pytest/per-target logs are untouched.
+_LOG_LINE_PREFIX_RE = re.compile(
+    r"(?m)^(?:[^\t\n]*\t){0,3}[ \t\ufeff]*"
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z[ \t]?"
+)
+
 # Ascend-tree python paths for own-diff triage (CI logs carry the runner's
 # absolute prefix; the regex matches the repo-relative suffix).  Only
 # failure-attribution lines count — job logs also print the full
@@ -226,6 +239,18 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
 
 
+def normalize_log(text: str) -> str:
+    """``strip_ansi`` plus the runner's per-line ``<job>\\t<step>\\t<ts>`` prefix.
+
+    This is the text every signature / line-anchored parser must read.  A
+    ``gh run view --job ... --log`` download (the fallback when the log API
+    redirect is refused by the runner's proxy) prefixes EVERY line with the
+    job name, the step name and the timestamp, so ``^FAILED`` and
+    ``^<path>.py:LINE:`` never matched anything.
+    """
+    return _LOG_LINE_PREFIX_RE.sub("", strip_ansi(text))
+
+
 def classify_log(text: str) -> str:
     """Signature-classify one failing job log: rebase|csrc|content|infra|unknown.
 
@@ -235,7 +260,7 @@ def classify_log(text: str) -> str:
     and conflating them made ``/main2main --fix`` call a real cpu-ut failure
     unfixable (PR 24841).
     """
-    text = strip_ansi(text)
+    text = normalize_log(text)
     if not text.strip():
         return "unknown"
     if _CSRC_SIG in text:
@@ -254,7 +279,7 @@ def classify_log(text: str) -> str:
 def extract_failure_files(text: str) -> list[str]:
     """Repo-relative .py paths of likely root causes inside a CI log."""
     seen: list[str] = []
-    for line in strip_ansi(text).splitlines():
+    for line in normalize_log(text).splitlines():
         m = (_FRAME_RE.search(line) or _MARK_RE.search(line)
              or _MYPY_RE.search(line))
         if m and m.group("path") not in seen:

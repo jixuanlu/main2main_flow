@@ -99,6 +99,27 @@ def test_extract_failed_targets_survives_the_colored_ci_log():
     ]
 
 
+def test_extract_failed_targets_survives_the_gh_line_prefix():
+    # The proxied log download falls back to `gh run view --job --log`, which
+    # prefixes every line with "<job>\t<step>\t<timestamp> " (cli/cli#13687).
+    # That is what round 1 of PR 24841 actually read: 15.5 MB, three FAILED
+    # lines, zero parsed targets -> the scan refused its own evidence.
+    prefixed = "".join(
+        "cpu-ut (vllm@978ffa43) / cpu-ut card-(part 1-1)\trun-selected-tests\t"
+        f"2026-12-07T16:20:00.1234567Z {line}\n"
+        for line in ANSI_FAILED_LOG.splitlines()
+    )
+    assert fix._extract_failed_targets(prefixed) == [
+        "tests/ut/models/test_hybrid_block_size_contract.py::test_qwen38_27b_mamba_state_page_size[1-3207168]"
+    ]
+    checkout = (
+        "cpu-ut\tCheckout vllm\t2026-12-07T16:20:00Z From https://github.com/vllm-project/vllm\n"
+        "cpu-ut\tCheckout vllm\t2026-12-07T16:20:00Z  * commit 978ffa43bafcb845155318edb792259d56d09106"
+        " -> FETCH_HEAD\n"
+    )
+    assert fix._extract_vllm_ref(checkout) == "978ffa43bafcb845155318edb792259d56d09106"
+
+
 def test_extract_vllm_ref_accepts_tag_branch_and_commit():
     assert (
         fix._extract_vllm_ref("From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD\n") == "v0.34.0"
@@ -367,9 +388,96 @@ def test_scan_upgrades_an_unreadable_log_from_the_artifact(monkeypatch, tmp_path
     assert scan["vllm_versions"] == ["978ffa43bafcb845155318edb792259d56d09106"]
     assert scan["jobs"][0]["classification"] == "content"
     assert scan["jobs"][0]["source"] == "artifact"
+    assert scan["jobs"][0]["targets"] == 1
+    assert scan["jobs"][0]["artifact_logs"] == 1
     assert "job log unavailable: proxy refused the redirect" in scan["digest"]
     assert "run log (pytest): evidence/artifacts/run-47834326521/" in scan["digest"]
     assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+
+
+def test_scan_parses_targets_from_the_artifact_of_a_content_job(monkeypatch, tmp_path, capsys):
+    # The exact round-1 shape: the job log is readable enough to be classified
+    # content (a stray AssertionError) but carries no FAILED line, while the
+    # bundle holds the three real ones.  The artifact must be parsed, not just
+    # listed — otherwise "content with 0 targets" refuses the round again.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: None)
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [
+            check(
+                "cpu-ut (vllm@978ffa43bafcb845155318edb792259d56d09106) / cpu-ut card-(part 1-1)",
+                "failure",
+                "47834326521",
+                "146708240393",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        fix,
+        "_download_job_log",
+        lambda repo, job_id, dest: (
+            "cpu-ut (vllm@978ffa43) / cpu-ut card-(part 1-1)\trun-selected-tests\t"
+            "2026-12-07T16:20:00Z AssertionError: setup probe failed\n",
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        fix,
+        "_list_artifacts",
+        lambda repo, run_id: [
+            {
+                "name": "selected-test-logs-vllm-978ffa43bafcb845155318edb792259d56d09106-cpu-0card-1-1",
+                "id": 7,
+                "size_in_bytes": 7504861,
+            }
+        ],
+    )
+
+    def fake_artifact(repo, artifact_id, dest_dir):
+        inner = dest_dir / "selected-tests-cpu-0card"
+        inner.mkdir(parents=True)
+        (inner / "1-cpu-ut.log").write_text(ANSI_FAILED_LOG, encoding="utf-8")
+
+    monkeypatch.setattr(fix, "_download_artifact", fake_artifact)
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is True
+    assert scan["targets"] == [
+        "tests/ut/models/test_hybrid_block_size_contract.py::test_qwen38_27b_mamba_state_page_size[1-3207168]"
+    ]
+    assert scan["jobs"][0]["classification"] == "content"
+    assert scan["jobs"][0]["source"] == "job-log"
+    assert scan["jobs"][0]["targets"] == 1
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+
+
+def test_scan_reports_why_a_content_job_has_no_targets(monkeypatch, tmp_path, capsys):
+    # A refusal leaves no evidence artifact behind (the upload is gated on
+    # has_fixables), so the job log itself must name what went wrong.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: None)
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [check("cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)", "failure", "10", "100")],
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(
+        fix,
+        "_download_job_log",
+        lambda repo, job_id, dest: ("weird\tstep\t2026-12-07T16:20:00Z FAILED to fetch the runner cache\n", ""),
+    )
+
+    assert fix.scan_stage(7, 1, "", 10) == 1
+    stderr = capsys.readouterr().err
+    assert "evidence line(s) carry FAILED but none parsed as a target" in stderr
+    assert "FAILED to fetch the runner cache" in stderr
+    assert "cpu-ut (vllm@abc) / cpu-ut card-(part 1-1): content" in stderr
 
 
 def test_scan_keeps_artifact_bundles_of_different_runs_apart(monkeypatch, tmp_path):
@@ -456,6 +564,11 @@ def test_scan_refuses_a_test_failure_with_no_parsable_target(monkeypatch, tmp_pa
     assert fix.scan_stage(7, 1, "", 10) == 1
     assert comments and "no pytest target could be parsed" in comments[0]
     assert "Nothing was pushed" in comments[0]
+    # The comment must not promise an evidence artifact: the upload is gated on
+    # has_fixables, so a refusal leaves nothing behind on GitHub.
+    assert "Evidence read:" in comments[0]
+    assert "stays on the runner" in comments[0]
+    assert "fix-evidence" not in comments[0]
     scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
     assert scan["has_fixables"] is False
     assert json.loads(capsys.readouterr().out)["has_fixables"] is False

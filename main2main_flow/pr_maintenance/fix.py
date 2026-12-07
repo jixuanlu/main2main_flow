@@ -162,13 +162,15 @@ def _sanitize_target(target: str) -> str:
 def _extract_failed_targets(text: str) -> list[str]:
     """Failed pytest targets named in one log, deduplicated in order.
 
-    ANSI is stripped first: ``run_selected_tests.sh`` runs
-    ``pytest -sv --color=yes``, so the real line is
-    ``\\x1b[31mFAILED\\x1b[0m tests/...`` and a ``^FAILED`` regex never fires.
-    Missing that made every round produce zero targets and therefore no
-    targeted verification at all (PR 24841).
+    ANSI *and* the runner's per-line ``<job>\\t<step>\\t<timestamp>`` prefix are
+    stripped first: ``run_selected_tests.sh`` runs ``pytest -sv --color=yes``
+    (so the real line is ``\\x1b[31mFAILED\\x1b[0m tests/...``), and a
+    ``gh run view --job ... --log`` download prefixes every line, so a
+    ``^FAILED`` regex never fired for either reason.  Missing that made every
+    round produce zero targets and therefore no targeted verification at all
+    (PR 24841).
     """
-    text = _monitor().strip_ansi(text)
+    text = _monitor().normalize_log(text)
     found = [m.group(1) for m in _SUMMARY_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_FAILED_RE.finditer(text)]
     return [t for t in dict.fromkeys(found) if t.startswith("tests/")]
@@ -176,7 +178,7 @@ def _extract_failed_targets(text: str) -> list[str]:
 
 def _extract_vllm_ref(text: str) -> str:
     """The vLLM ref a selected-tests job installed, from its checkout log."""
-    match = _VLLM_REF_RE.search(_monitor().strip_ansi(text))
+    match = _VLLM_REF_RE.search(_monitor().normalize_log(text))
     return match.group(1) if match else ""
 
 
@@ -230,7 +232,15 @@ def _download_job_log(repo: str, job_id: str, dest: Path) -> tuple[str, str]:
             f"attempt {index}: exit {result.returncode}: "
             f"{(result.stderr or '').strip()[-300:] or 'empty output'}")
     if text:
-        detail = "" if not problems else f"recovered on attempt {len(problems) + 1}"
+        detail = ""
+        if problems:
+            # Keep WHY the first endpoint failed visible: the evidence artifact
+            # is not uploaded when the scan refuses, so this stderr line is the
+            # only trace of a proxy/redirect problem.
+            detail = (
+                f"recovered on attempt {len(problems) + 1} "
+                f"({problems[0].replace(chr(10), ' ')[:200]})"
+            )
     else:
         detail = "; ".join(problems) or "empty output"
     dest.write_text(text, encoding="utf-8")
@@ -479,11 +489,15 @@ def _artifact_text(dirs: list[Path]) -> str:
 
 
 def _upgrade_from_artifacts(record: dict, artifacts_root: Path, classify_log) -> None:
-    """Re-classify an unreadable/signature-less record from its artifact.
+    """Attach a record's artifact logs and re-classify an unreadable/silent one.
 
-    Only an upgrade is accepted: an artifact that says nothing cannot turn a
-    readable "infra" verdict into "unknown".  ``artifact_text`` joins the
-    record's evidence so target extraction and the digest see it.
+    The bundle is ALWAYS attached to ``artifact_text``: it is the clean
+    ``pytest`` log, so target extraction must see it even when the job log was
+    readable enough to be classified ``content`` (PR 24841: a 15.5 MB
+    gh-downloaded job log classified content while its 7.5 MB bundle held the
+    three FAILED lines the parser needed).  Only an upgrade is accepted for
+    the classification itself: an artifact that says nothing cannot turn a
+    readable "infra" verdict into "unknown".
     """
     dirs = _record_artifact_dirs(record, artifacts_root)
     if not dirs:
@@ -493,9 +507,10 @@ def _upgrade_from_artifacts(record: dict, artifacts_root: Path, classify_log) ->
         for directory in dirs
         for path in sorted(directory.rglob("*.log"))
     ]
+    text = _artifact_text(dirs)
+    record["artifact_text"] = text
     if record["classification"] not in ("infra", "unknown"):
         return
-    text = _artifact_text(dirs)
     upgraded = classify_log(text)
     print(
         f"[main2main-pr] {record['name']}: job log {record.get('bytes', 0)} byte(s) "
@@ -504,7 +519,6 @@ def _upgrade_from_artifacts(record: dict, artifacts_root: Path, classify_log) ->
     )
     if upgraded in ("content", "rebase", "csrc"):
         record["classification"] = upgraded
-        record["artifact_text"] = text
         record["log_source"] = "artifact"
         record["fetch_error"] = record.get("fetch_error") or "job log unreadable; classified from the artifact"
 
@@ -512,6 +526,27 @@ def _upgrade_from_artifacts(record: dict, artifacts_root: Path, classify_log) ->
 def _record_text(record: dict) -> str:
     """Every readable line of evidence for one job (job log + artifact logs)."""
     return "\n".join(part for part in (record.get("log_text"), record.get("artifact_text")) if part)
+
+
+def _report_unparsed_failures(name: str, text: str) -> None:
+    """Dump a few FAILED-bearing lines when a content job yields no target.
+
+    Round 1 of PR 24841 refused with "no pytest target could be parsed" while
+    the log plainly carried three FAILED lines (they sat behind a
+    ``<job>\\t<step>\\t<timestamp>`` prefix).  The refusal does not upload the
+    evidence artifact, so the job log is the only place the next occurrence
+    can be diagnosed from — show what actually matched the marker.
+    """
+    lines = [line.strip() for line in _monitor().normalize_log(text).splitlines() if "FAILED" in line]
+    if not lines:
+        print(f"[main2main-pr] {name}: no FAILED marker anywhere in the evidence", file=sys.stderr)
+        return
+    print(
+        f"[main2main-pr] {name}: {len(lines)} evidence line(s) carry FAILED but none parsed as a target:",
+        file=sys.stderr,
+    )
+    for line in lines[:3]:
+        print(f"[main2main-pr]   {line[:200]}", file=sys.stderr)
 
 
 def _is_test_job(name: str) -> bool:
@@ -529,6 +564,11 @@ def _job_evidence(records: list[dict]) -> list[dict]:
             "classification": record.get("classification", ""),
             "source": record.get("log_source") or ("job-log" if record.get("bytes") else ""),
             "bytes": record.get("bytes", 0),
+            # Per-job parse result: "content but 0 targets" is exactly the shape
+            # that refused round 1 of PR 24841, and it must be visible in the
+            # evidence rather than only in the PR comment.
+            "targets": len(record.get("targets") or []),
+            "artifact_logs": len(record.get("artifact_logs") or []),
             "fetch_error": record.get("fetch_error", ""),
         }
         for record in records
@@ -571,13 +611,14 @@ def _write_scan_evidence(
         f"- has fixables: `{payload.get('has_fixables')}`",
         f"- failed checks examined: {len(records)}",
         "",
-        "| check | conclusion | classification | source | bytes | fetch error |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| check | conclusion | classification | source | bytes | targets | artifact logs | fetch error |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for entry in document["jobs"]:
         lines.append(
             f"| {entry['name']} | {entry['conclusion']} | {entry['classification']} | "
-            f"{entry['source'] or '-'} | {entry['bytes']} | {entry['fetch_error'] or '-'} |"
+            f"{entry['source'] or '-'} | {entry['bytes']} | {entry['targets']} | "
+            f"{entry['artifact_logs']} | {entry['fetch_error'] or '-'} |"
         )
     if document["superseded"]:
         lines += ["", "## Superseded check-runs (older attempt, not evidence)"]
@@ -605,7 +646,9 @@ def _build_digest(records: list[dict], infra: list[dict], notes: list[str], arti
             lines.append(f"job log unavailable: {record['fetch_error']}")
         for path in record.get("artifact_logs", []):
             lines.append(f"run log (pytest): {path}")
-        job_targets = _extract_failed_targets(_record_text(record))
+        job_targets = record.get("targets")
+        if job_targets is None:
+            job_targets = _extract_failed_targets(_record_text(record))
         if job_targets:
             lines.append("failed targets: " + ", ".join(job_targets))
             for target in job_targets:
@@ -819,7 +862,20 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
     vllm_refs: list[str] = []
     for record in content:
         text = _record_text(record)
-        targets.extend(_extract_failed_targets(text))
+        # Parse once per job: the text can be ~20 MB (a gh-prefixed 15.5 MB job
+        # log plus its 7.5 MB artifact bundle) and the digest, the refusal
+        # guard and the evidence all read the same result.
+        record["targets"] = _extract_failed_targets(text)
+        targets.extend(record["targets"])
+        print(
+            f"[main2main-pr] {record['name']}: {record['classification']} "
+            f"(job log {record.get('bytes', 0)} byte(s), "
+            f"{len(record.get('artifact_logs') or [])} artifact log(s)) "
+            f"-> {len(record['targets'])} target(s)",
+            file=sys.stderr,
+        )
+        if not record["targets"] and _is_test_job(record["name"]):
+            _report_unparsed_failures(record["name"], text)
         precommit_failed = precommit_failed or "pre-commit" in record["name"].lower()
         # The job name's matrix value is the primary source (the chain's own
         # verify jobs are named for it); the checkout log is the fallback for
@@ -850,20 +906,26 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
     blind = [
         record["name"]
         for record in content
-        if _is_test_job(record["name"]) and not _extract_failed_targets(_record_text(record))
+        if _is_test_job(record["name"]) and not record["targets"]
     ]
     if blind or not (targets or precommit_failed):
         detail = blind or [record["name"] for record in content]
         body = [
             "[Bot]: main2main fix: the failing check(s) below run tests, but no pytest target "
-            "could be parsed from their logs, so a fix could not be verified:",
+            "could be parsed from the evidence, so a fix could not be verified:",
             "",
         ]
         body += [f"- {name}" for name in detail]
         body += [
             "",
-            "Nothing was pushed. The collected evidence is in the `fix-evidence` artifact; "
-            "re-invoke `/main2main --fix` once the logs are retrievable, or repair manually.",
+            "Nothing was pushed. Evidence read: "
+            + "; ".join(
+                f"{record['name']} = job log {record.get('bytes', 0)} byte(s) + "
+                f"{len(record.get('artifact_logs') or [])} artifact log(s)"
+                for record in content
+            )
+            + ". It stays on the runner (`/tmp/main2main-fix`); re-run `/main2main --fix` to "
+            "collect it again, or repair manually.",
         ]
         comment(pr, "\n".join(body))
         _write_scan_evidence(

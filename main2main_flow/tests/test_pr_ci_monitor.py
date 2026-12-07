@@ -236,6 +236,36 @@ def test_extract_failure_files_and_triage():
                                ["vllm_ascend/a.py"]) == "inherited"
 
 
+def test_normalize_log_drops_the_gh_line_prefix():
+    # `gh run view --job <id> --log` prints "<job>\t<step>\t<timestamp> msg"
+    # (cli/cli#13687).  Round 1 of PR 24841 downloaded 15.5 MB of it and every
+    # line-anchored parser saw a job name where FAILED should have been.
+    two_tabs = (
+        "cpu-ut (vllm@978ffa43) / cpu-ut card-(part 1-1)\trun-selected-tests\t"
+        "2026-12-07T16:20:00.1234567Z FAILED tests/ut/x.py::t\n"
+    )
+    bom = "cpu-ut card-(part 1-1)\tUNKNOWN STEP\t\ufeff2026-12-07T16:20:00Z FAILED tests/ut/y.py\n"
+    bare = "2026-12-07T16:20:00.1234567Z FAILED tests/ut/z.py\n"
+    plain = "FAILED tests/ut/w.py\n"
+    assert mon.normalize_log(two_tabs) == "FAILED tests/ut/x.py::t\n"
+    assert mon.normalize_log(bom) == "FAILED tests/ut/y.py\n"
+    assert mon.normalize_log(bare) == "FAILED tests/ut/z.py\n"
+    assert mon.normalize_log(plain) == plain
+    # ANSI is still removed in the same pass.
+    assert mon.normalize_log("\x1b[31mFAILED\x1b[0m tests/ut/a.py\n") == "FAILED tests/ut/a.py\n"
+
+
+def test_extract_failure_files_reads_a_gh_prefixed_log():
+    prefixed = (
+        "E2E / cpu-ut\tRun the tests\t2026-12-07T16:20:00.1234567Z "
+        "FAILED tests/ut/models/test_x.py::test_page_size[1-2] - AttributeError\n"
+        "E2E / cpu-ut\tRun mypy\t2026-12-07T16:20:01.1234567Z "
+        "tests/ut/models/test_y.py:8: error: bad type  [arg-type]\n"
+    )
+    assert mon.extract_failure_files(prefixed) == [
+        "tests/ut/models/test_x.py", "tests/ut/models/test_y.py"]
+
+
 def test_extract_failure_files_ignores_test_listing():
     # Job logs print the whole selected-test list; a bare path there is
     # not a root cause — only traceback frames / FAILED / mypy lines are.
