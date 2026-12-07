@@ -17,6 +17,7 @@ dependencies = [
 [project.scripts]
 kickoff = "main2main_flow.cli:kickoff"
 main2main-interface-report = "main2main_flow.interface_report.run:main"
+main2main-pr = "main2main_flow.pr_maintenance.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -24,3 +25,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["main2main_flow"]
+
+[tool.ruff]
+# Same width as vllm-ascend, where this code came from.
+line-length = 120

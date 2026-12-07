@@ -1,0 +1,545 @@
+# Copyright (c) 2026 vLLM Ascend contributors. Apache-2.0.
+"""Fix-chain tests for the main2main PR maintenance commands."""
+
+import json
+
+import pytest
+
+import main2main_flow.scripts.utils.pr_ci_monitor as monitor
+from main2main_flow.pr_maintenance import agent, fix
+
+
+def pull(**changes):
+    payload = {
+        "state": "open",
+        "labels": [{"name": "main2main"}],
+        "user": {"login": "submitter-dev"},
+        "head": {"repo": {"full_name": "submitter-dev/vllm-ascend"}, "ref": "main2main_auto", "sha": "abc"},
+        "draft": True,
+        "mergeable": False,
+        "mergeable_state": "dirty",
+    }
+    return payload | changes
+
+
+class _AgentResult:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def check(name, conclusion, run_id, job_id, status="completed"):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "details_url": f"https://github.com/vllm-project/vllm-ascend/actions/runs/{run_id}/job/{job_id}",
+    }
+
+
+PRECOMMIT_LOG = "feature.py:1:8: F401 [*] unused import\n- Hook id: ruff\n"
+E2E_LOG = (
+    "From https://github.com/vllm-project/vllm\n"
+    " * tag v0.34.0 -> FETCH_HEAD\n"
+    "=== TEST SUMMARY ===\n"
+    "  FAILED: tests/e2e/foo.py::test_bar\n"
+    "    log: /tmp/selected-tests-910b4-2card/1-e2e_foo.py__test_bar.log\n"
+    "  FAILED: tests/ut/test_baz.py\n"
+    "  PASSED: tests/e2e/other.py\n"
+    "1 failed, 2 passed\n"
+    "FAILED tests/e2e/foo.py::test_bar - assert False\n"
+)
+
+
+# --- Pure helpers ---
+
+
+def test_parse_details_url():
+    url = "https://github.com/vllm-project/vllm-ascend/actions/runs/47506224546/job/135641197647"
+    assert fix._parse_details_url(url) == ("47506224546", "135641197647")
+    assert fix._parse_details_url("") == ("", "")
+    assert fix._parse_details_url(None) == ("", "")
+
+
+def test_sanitize_target_mirrors_run_selected_tests_sh():
+    # run_selected_tests.sh: strip "tests/", strip a trailing ".py", then
+    # every character outside [a-zA-Z0-9_.-] — including "/" — becomes one
+    # underscore, so the log name is always a flat file name.
+    assert fix._sanitize_target("tests/e2e/foo.py::test_bar") == "e2e_foo.py__test_bar"
+    assert fix._sanitize_target("tests/ut/test_baz.py") == "ut_test_baz"
+    assert fix._sanitize_target("tests/e2e/foo.py") == "e2e_foo"
+
+
+def test_extract_failed_targets_reads_both_channels_and_dedups():
+    text = E2E_LOG + "FAILED tests/ut/test_qux.py::test_n\nFAILED some/other/target.py\n"
+    assert fix._extract_failed_targets(text) == [
+        "tests/e2e/foo.py::test_bar",
+        "tests/ut/test_baz.py",
+        "tests/ut/test_qux.py::test_n",
+    ]
+
+
+def test_extract_vllm_ref_accepts_tag_branch_and_commit():
+    assert (
+        fix._extract_vllm_ref("From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD\n") == "v0.34.0"
+    )
+    assert fix._extract_vllm_ref("From https://github.com/vllm-project/vllm\n * branch main -> FETCH_HEAD\n") == "main"
+    assert (
+        fix._extract_vllm_ref("From https://github.com/vllm-project/vllm\n * commit 9cff0f6 -> FETCH_HEAD\n")
+        == "9cff0f6"
+    )
+    assert fix._extract_vllm_ref("no checkout here") == ""
+
+
+def test_failed_from_checks_keeps_completed_failures_only():
+    checks = [
+        check("ci-gate", "failure", "1", "1"),
+        check("pre-commit", "success", "1", "2"),
+        check("build", "failure", "1", "3", status="in_progress"),
+        check("310p-2 card-(part 1-1)", "failure", "12", "22"),
+        check("skippable", "skipped", "1", "4"),
+    ]
+    assert fix._failed_from_checks(checks) == [
+        {"name": "310p-2 card-(part 1-1)", "run_id": "12", "job_id": "22", "conclusion": "failure"}
+    ]
+
+
+def test_failed_from_run_filters_to_the_chain_jobs(monkeypatch):
+    def fake_gh(args, payload=None):
+        if args[0].endswith("/actions/runs/42"):
+            return {"head_sha": "mainsha"}
+        assert args[0].endswith("mainsha/check-runs?per_page=100")
+        return {
+            "check_runs": [
+                check("someone-elses-job", "failure", "41", "9"),
+                check("main2main fix: write-back", "failure", "42", "10"),
+                check("main2main fix: write-back", None, "42", "11", status="in_progress"),
+                check("run", "failure", "42", "12"),
+                check("910b-2 card-(part 1-1)", "failure", "42", "22"),
+                check("cpu (part 1-1)", "success", "42", "23"),
+            ]
+        }
+
+    monkeypatch.setattr(fix, "gh_json", fake_gh)
+    assert fix._failed_from_run("vllm-project/vllm-ascend", "42") == [
+        {"name": "910b-2 card-(part 1-1)", "run_id": "42", "job_id": "22", "conclusion": "failure"}
+    ]
+
+
+# --- Routing guard ---
+
+
+def test_assert_targets_routed_accepts_string_tests_and_deleted_files(tmp_path):
+    groups = [{"runner": "cpu", "tests": "tests/ut/a.py::test_x tests/e2e/b.py"}]
+    fix._assert_targets_routed(tmp_path, ["tests/ut/a.py::test_x", "tests/e2e/b.py"], groups)
+
+    # A fix that deleted the broken test needs no verification of it.
+    fix._assert_targets_routed(tmp_path, ["tests/e2e/gone.py"], groups)
+
+
+def test_assert_targets_routed_rejects_an_unrouted_live_target(tmp_path):
+    (tmp_path / "tests" / "e2e").mkdir(parents=True)
+    (tmp_path / "tests" / "e2e" / "c.py").write_text("def test_c(): pass\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="tests/e2e/c.py"):
+        fix._assert_targets_routed(tmp_path, ["tests/e2e/c.py"], [{"tests": ""}])
+
+
+# --- Prompt ---
+
+
+def test_build_fix_prompt_carries_the_digest_and_round():
+    prompt = agent.build_fix_prompt({"digest": "## Failing checks to repair\n- pre-commit"}, 1)
+    assert "Failing checks" in prompt
+    assert "round 1" in prompt
+    assert "fix-summary.json" in prompt
+
+    retry = agent.build_fix_prompt({"digest": "d"}, 2)
+    assert "previous fix round" in retry
+    assert "do not repeat the same fix" in retry
+
+    gated = agent.build_fix_prompt({"digest": "d"}, 1, gate_retry="- Hook id: ruff\nF401 unused import")
+    assert "F401 unused import" in gated
+
+
+# --- Scan stage ---
+
+
+def test_scan_refuses_a_personal_pr(monkeypatch):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull(user={"login": "alice"}))
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+
+    assert fix.scan_stage(7, 1, "", 10) == 1
+    assert comments and "refused" in comments[0]
+
+
+def test_scan_rejects_a_round_outside_the_budget(monkeypatch):
+    comments = []
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+
+    assert fix.scan_stage(7, 3, "", 10) == 1
+    assert comments and "retry budget" in comments[0]
+
+
+def test_scan_waits_and_reports_when_ci_is_still_running(monkeypatch, capsys):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: None)
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "has not finished" in comments[0]
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "has_fixables": False, "head_sha": "abc"}
+
+
+def test_scan_redirects_rebase_signatures(monkeypatch, capsys):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix, "_await_checks", lambda repo, sha, minutes: [check("prepare-csrc-cache", "failure", "1", "5")]
+    )
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "rebase")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: "CONFLICT (content): merge conflict")
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "--rebase" in comments[0]
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+
+
+def test_scan_reports_infra_only_failures(monkeypatch, capsys):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("runner-reset", "failure", "1", "6")])
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "infra")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: "lost contact with the runner")
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "environmental" in comments[0]
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+
+
+def test_scan_declares_green_ci(monkeypatch, capsys):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("pre-commit", "success", "1", "7")])
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "green" in comments[0]
+
+
+def test_scan_collects_targets_versions_and_per_target_logs(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    logs = {
+        "21": PRECOMMIT_LOG,
+        "22": E2E_LOG,
+    }
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [
+            check("ci-gate", "failure", "1", "1"),
+            check("pre-commit", "failure", "11", "21"),
+            check("310p-2 card-(part 1-1)", "failure", "12", "22"),
+            check("still-running", "failure", "12", "23", status="in_progress"),
+        ],
+    )
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: logs.get(job_id, ""))
+
+    def fake_artifact(repo, artifact_id, dest_dir):
+        inner = dest_dir / "selected-tests-910b4-2card"
+        inner.mkdir(parents=True)
+        (inner / "1-e2e_foo.py__test_bar.log").write_text("assert False\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        fix,
+        "_list_artifacts",
+        lambda repo, run_id: [{"name": "selected-test-logs-vllm-v0.34.0-910b4-2card-0", "id": 55}]
+        if run_id == "12"
+        else [],
+    )
+    monkeypatch.setattr(fix, "_download_artifact", fake_artifact)
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["targets"] == ["tests/e2e/foo.py::test_bar", "tests/ut/test_baz.py"]
+    assert scan["vllm_versions"] == ["v0.34.0"]
+    assert scan["precommit_failed"] is True
+    assert scan["round"] == 1
+    # Both evidence channels are referenced from the digest.
+    assert "full log: evidence/logs/" in scan["digest"]
+    assert "per-target log (tests/e2e/foo.py::test_bar)" in scan["digest"]
+    assert "e2e_foo.py__test_bar.log" in scan["digest"]
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "has_fixables": True, "head_sha": "abc"}
+    assert comments and "2 failing check(s)" in comments[0]
+    assert "verification branch" in comments[0]
+
+
+def test_scan_records_no_version_when_no_channel_names_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: None)
+    monkeypatch.setattr(
+        fix,
+        "_failed_from_run",
+        lambda repo, run_id: [{"name": "cpu (part 1-1)", "run_id": "99", "job_id": "31", "conclusion": "failure"}],
+    )
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: "FAILED tests/ut/no_version.py\n")
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+
+    assert fix.scan_stage(7, 2, "99", 0) == 0
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["targets"] == ["tests/ut/no_version.py"]
+    assert scan["vllm_versions"] == []
+
+
+# --- Apply stage ---
+
+
+def scan_file(tmp_path, **overrides):
+    scan = {
+        "pr": 7,
+        "round": 1,
+        "head_sha": "abc",
+        "digest": "## Failing checks to repair",
+        "targets": ["tests/e2e/foo.py::test_bar"],
+        "precommit_failed": True,
+        "vllm_versions": ["v0.34.0"],
+    }
+    scan.update(overrides)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    (evidence / "scan.json").write_text(json.dumps(scan), encoding="utf-8")
+    return evidence
+
+
+def test_apply_requires_scan_evidence(monkeypatch, tmp_path):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    assert fix.apply_stage(7, 1, tmp_path / "ws", empty) == 1
+    assert comments and "no scan evidence" in comments[0]
+
+
+def test_apply_fixes_and_publishes_the_verification_branch(monkeypatch, tmp_path, capsys):
+    order = {}
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    summary_path = tmp_path / "fix-summary.json"
+    summary_path.write_text(json.dumps({"summary": "fixed the flaky retry"}), encoding="utf-8")
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+
+    def fake_prepare(ws, payload, ref=None):
+        order["ref"] = ref
+        return ""
+
+    def fake_commit(ws, message):
+        order["message"] = message
+        return "newsha"
+
+    def fake_route(ws, targets):
+        order["targets"] = targets
+        return [{"runner": "linux-amd64-cpu-2-hk", "tests": " ".join(targets)}]
+
+    def fake_sync(ws):
+        order["fork-main"] = True
+        return "basesha"
+
+    def fake_git(ws, *args, **kwargs):
+        order["push"] = args
+        return ""
+
+    monkeypatch.setattr(fix, "prepare_workspace", fake_prepare)
+    monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(fix, "run_agent", lambda prompt, ws, model: _AgentResult())
+    monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(fix, "lint_gate", lambda ws: (True, "ruff 0.14.0"))
+    monkeypatch.setattr(fix, "verify_precommit", lambda ws: (True, "pre-commit passed"))
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(fix, "commit_changes", fake_commit)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {"summary": "fixed the flaky retry"})
+    monkeypatch.setattr(fix, "_route_targets", fake_route)
+    monkeypatch.setattr(fix, "_sync_fork_main", fake_sync)
+    monkeypatch.setattr(fix, "git", fake_git)
+    monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", summary_path)
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert order["ref"] is None
+    assert order["message"] == "fix: repair main2main CI failures (round 1)"
+    assert order["targets"] == ["tests/e2e/foo.py::test_bar"]
+    assert order["push"][0] == "push"
+    result = json.loads(capsys.readouterr().out)
+    assert result["verify_branch"] == "main2main/fix/7/r1"
+    assert result["verify_sha"] == "newsha"
+    assert result["base_sha"] == "basesha"
+    assert result["has_targets"] is True
+    assert json.loads(result["vllm_versions"]) == ["v0.34.0"]
+    assert json.loads(result["test_groups"])[0]["tests"] == "tests/e2e/foo.py::test_bar"
+    # The evidence copy never reaches the committed tree.
+    assert not (workspace / "evidence").exists()
+
+
+def test_apply_round_two_continues_from_the_previous_branch(monkeypatch, tmp_path, capsys):
+    refs = []
+    evidence = scan_file(tmp_path, round=2)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: refs.append(ref) or "")
+    monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(fix, "run_agent", lambda prompt, ws, model: _AgentResult())
+    monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(fix, "lint_gate", lambda ws: (True, "ruff 0.14.0"))
+    monkeypatch.setattr(fix, "verify_precommit", lambda ws: (True, "pre-commit passed"))
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(fix, "commit_changes", lambda ws, message: "newsha")
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(fix, "_route_targets", lambda ws, targets: [])
+    monkeypatch.setattr(fix, "_sync_fork_main", lambda ws: "basesha")
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: "")
+    monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", tmp_path / "fix-summary.json")
+
+    assert fix.apply_stage(7, 2, workspace, evidence) == 0
+    assert refs == ["main2main/fix/7/r1"]
+    result = json.loads(capsys.readouterr().out)
+    assert result["verify_branch"] == "main2main/fix/7/r2"
+    assert result["has_targets"] is False
+
+
+def test_apply_stops_when_the_lint_gate_fails(monkeypatch, tmp_path):
+    comments = []
+    pushed = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: "")
+    monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(fix, "run_agent", lambda prompt, ws, model: _AgentResult())
+    monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(fix, "lint_gate", lambda ws: (False, "ruff 0.14.0: errors remained\nF401 feature.py:1"))
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: pushed.append(args) or "")
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+    assert comments and "ruff still fails" in comments[0]
+    assert pushed == []
+
+
+def test_apply_stops_when_the_agent_changes_nothing(monkeypatch, tmp_path):
+    comments = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: "")
+    monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(fix, "run_agent", lambda prompt, ws, model: _AgentResult())
+    monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(fix, "lint_gate", lambda ws: (True, "ruff 0.14.0"))
+    monkeypatch.setattr(fix, "verify_precommit", lambda ws: (True, "pre-commit passed"))
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: [])
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {"summary": "everything was upstream-inherited"})
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", tmp_path / "fix-summary.json")
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+    assert comments and "no code changes" in comments[0]
+    assert "upstream-inherited" in comments[0]
+
+
+# --- Write-back stage ---
+
+
+def test_writeback_dispatches_round_two_with_the_run_id(monkeypatch):
+    dispatches = []
+    comments = []
+
+    def fake_gh(args, payload=None):
+        if "dispatches" in args[0]:
+            dispatches.append(payload)
+            return {}
+        return pull()
+
+    monkeypatch.setattr(fix, "gh_json", fake_gh)
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_failed_from_run", lambda repo, run_id: [{"name": "910b-2 card-(part 1-1)"}])
+
+    assert fix.writeback_stage(7, 1, "failure", "abc", "main2main/fix/7/r1", "def", "42") == 1
+    assert dispatches == [{"ref": "main", "inputs": {"pr": "7", "round": "2", "source-run-id": "42"}}]
+    assert comments and "verification failed" in comments[0]
+    assert "Starting round 2" in comments[0]
+
+
+def test_writeback_reports_an_exhausted_budget(monkeypatch):
+    dispatches = []
+    comments = []
+    monkeypatch.setattr(
+        fix, "gh_json", lambda args, payload=None: dispatches.append(payload) if "dispatches" in args[0] else pull()
+    )
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_failed_from_run", lambda repo, run_id: [])
+
+    assert fix.writeback_stage(7, 2, "failure", "abc", "main2main/fix/7/r2", "def", "42") == 1
+    assert dispatches == []
+    assert comments and "budget is exhausted" in comments[0]
+    assert "PR head was left untouched" in comments[0]
+
+
+@pytest.mark.parametrize("verify_result", ["success", "skipped"])
+def test_writeback_pushes_the_verified_branch_and_rearms(monkeypatch, verify_result):
+    order = []
+    comments = []
+    refs = []
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: refs.append(ref) or "")
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: "def")
+    monkeypatch.setattr(fix, "push_with_lease", lambda ws, ref, sha: order.append(("push", ref, sha)))
+    monkeypatch.setattr(
+        fix, "update_baseline_if_current", lambda ws: order.append("baseline") or (True, "updated to `def`; inherited")
+    )
+    monkeypatch.setattr(fix, "rearm_ci", lambda pr: order.append("rearm"))
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+
+    assert fix.writeback_stage(7, 1, verify_result, "abc", "main2main/fix/7/r1", "def", "42") == 0
+    assert refs == ["main2main/fix/7/r1"]
+    assert ("push", "main2main_auto", "abc") in order
+    assert order[-2:] == ["baseline", "rearm"]
+    assert comments and "completed" in comments[0]
+    assert "re-armed" in comments[0]
+
+
+def test_writeback_reports_a_rejected_lease(monkeypatch):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: "")
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: "def")
+
+    def rejected(ws, ref, sha):
+        raise RuntimeError("push --force-with-lease failed: stale info")
+
+    monkeypatch.setattr(fix, "push_with_lease", rejected)
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+
+    assert fix.writeback_stage(7, 1, "success", "abc", "main2main/fix/7/r1", "def", "42") == 1
+    assert comments and "could not write the verified branch back" in comments[0]

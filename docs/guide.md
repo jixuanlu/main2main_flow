@@ -428,9 +428,9 @@ push 之前把本 run 的适配经验沉淀回 vllm-report 的 lessons（clone �
 5. 最后的安全网：`_git_push` 若检测到 `original_ascend_ref..HEAD` 多于 1 个 commit，会再次 force-squash 成单个 commit
 6. `gh pr create` 创建 draft PR（最多重试 5 次），body 取自 `final_summary.md`
 7. 添加 PR labels（默认 `main2main`）
-8. 关闭旧的 main2main auto PR（按 title pattern 匹配）
+8. 关闭旧的 main2main auto PR（按 title pattern 匹配）——**只关仍是 draft 的**；已点 Ready for review（`isDraft == false`）的旧 PR 视为准备合入的合入候选，保留不动、只打日志
 9. 推送 `main2main_baseline` ref 到 fork，供下次增量运行
-10. 清理旧的 `main2main_auto_*` 分支（保留最新 N 个，`MAIN2MAIN_KEEP_BRANCHES` 默认 3）
+10. 清理旧的 `main2main_auto_*` 分支（保留最新 N 个，`MAIN2MAIN_KEEP_BRANCHES` 默认 3）；Ready 状态 PR 的 head 分支无论多旧都保留（保护查询失败则整轮跳过清理，宁可不清也不误删合入候选的分支）
 
 **输出**：GitHub PR URL（打印到 stdout 并写入 `/tmp/main2main/pr_url.txt`）
 
@@ -453,6 +453,30 @@ PR 创建后，上游 `E2E` workflow 是双版本矩阵（main pin + release tag
 **终态语义**：`green`（round 0 即绿）/ `fixed`（修复后绿）/ `inherited`（全部失败非本 PR 可修）/ `exhausted` / `timeout` / `pr-closed` / `no-ci`（15 分钟宽限后仍无任何 CI）/ `error`。exhausted/timeout/inherited 会在 PR 上发一条确定性模板评论（失败 check + 已做动作 + 证据路径）。`ci-gate` 绿才算闭环完成。
 
 **关键机制**：修复以追加 commit + `--force-with-lease` 推送（每日 14:00 UTC 的 bot 会 force-with-lease 重写分支，所以成功修复后同时把分支回写到 fork 的 `main2main_baseline`，让下次日跑继承修复而不是重演同一冲突）。证据落 `workspace/pr_ci_watch/round-N/`（checks.json、失败 job 日志、triage.json、adapter_result.json）+ `pr_ci_watch_result.json`，随 run artifact 上传。监控器自身的任何失败只记录、不上抛——执行到这一步时 run 本身已经成功。独立运行：`python -m main2main_flow.scripts.utils.pr_ci_monitor --ascend-path <path> [--pr-url <url>]`。
+
+### 独立维护命令（`pr_maintenance`）
+
+`pr_ci_monitor` 只在**本次 run 的 PR** 上工作；已创建但仍未合并的 `main2main` PR 需要一个常驻入口。`main2main_flow/pr_maintenance/` 提供这组命令，由 vllm-ascend 的 `/main2main` slash command 与外部调度器经 `repository_dispatch`（`main2main-patrol` 事件，每两小时一次）触发的巡检（`pr_main2main_command.yml`）调用，安装时跟踪本仓库的 `main` 分支：
+
+```bash
+python3 -m main2main_flow.pr_maintenance parse          --args "--fix"
+python3 -m main2main_flow.pr_maintenance discover       # {"prs": [...]}，巡检查询用
+python3 -m main2main_flow.pr_maintenance guard          --pr 16372
+python3 -m main2main_flow.pr_maintenance rebase         --pr 16372 --workspace <dir>
+python3 -m main2main_flow.pr_maintenance resolve-review --pr 16372 --workspace <dir> [--findings F001]
+python3 -m main2main_flow.pr_maintenance fix-scan       --pr 16372 --round 1 [--source-run-id <id>] [--wait-minutes 15]
+python3 -m main2main_flow.pr_maintenance fix-apply      --pr 16372 --round 1 --workspace <dir>
+python3 -m main2main_flow.pr_maintenance fix-writeback  --pr 16372 --round 1 --verify-result success \
+                                                       --head-sha <sha> --verify-branch <branch> --verify-sha <sha> \
+                                                       --run-id <id>
+```
+
+- **资格**：只处理 author=`submitter-dev`、label=`main2main`、head 在 `submitter-dev/vllm-ascend` 的 open PR；个人 PR 一律拒绝。巡检只挑 `mergeable_state=dirty`（`behind`/`blocked`/`unknown` 不动，避免白烧一次 E2E），并跳过 15 分钟内刚推送过的 head。
+- **rebase**：复用 `baseline_rebase.rebase_baseline(strict=True, allow_ai=True)` 的 pin/`.github/` marker/语法守卫；`use_fresh`（会丢掉适配 commit）一律回滚并报失败，绝不让 PR 分支被重置成上游。成功后 `--force-with-lease` 推送并重新挂 `ci-run`（`pr_test.yaml` 不监听 `synchronize`）。
+- **resolve-review**：收集 AI review 状态评论里的 open findings + 未解决的人类 review thread，跑一轮 agent 改代码；`.github/` 与工具配置在 agent 前后用 `ci_config_guard` 快照/回滚（只丢 CI 改动，代码改动保留），无改动不推送；推送前过共享 ruff gate（自动修复并随 agent commit 提交，真实错误阻断推送）；推送后重新挂 `ci-run`、逐条回复并 resolve 已修 thread，再按 allowlist 触发 `/ai-review F### fixed in <sha>`。
+- **fix（`/main2main --fix`，vllm-ascend `_main2main_pr_job.yaml` 的 `mode: fix` 四段链）**：`fix-scan` 收集 PR head（round 1）或上一轮验证 run（round 2，按 check-run `details_url` 的 run id 识别本链 job）的失败 check-run，拉 job 日志 + `selected-test-logs-*` 双通道证据，用 `pr_ci_monitor` 的签名分类——rebase/csrc 签名转 `--rebase`、infra 只报告、content 继续——证据写入 `/tmp/main2main-fix`（scan.json + logs/ + artifacts/）并上传为 fix-evidence artifact。`fix-apply` 下载证据，在 fork 检出（round 2 从上一轮验证分支继续，上下文经 git 历史传递）跑一轮 agent；CI 配置快照/回滚、ruff gate + 仓库 pre-commit hooks 本地镜像 CI 校验、agent 不提交不推送；结果推到 fork 的 `main2main/fix/{pr}/r{round}` 验证分支（PR head 不动），失败目标经仓库自身 `select_tests.py` 路由（UT→CPU 组、E2E→归属硬件）。`verify`（workflow 侧）按失败涉及的 vLLM 版本矩阵调用 `_selected_tests.yaml`。`fix-writeback` 在验证绿（或 pre-commit-only 场景的 `skipped`）时 `--force-with-lease` 写回 PR head、回写 fork baseline、重新挂 `ci-run`；失败时只报告并 dispatch 恰好一轮重试（round 上限 2；dispatch payload 的输入名与工作流声明逐字一致，round 2 用 `source-run-id` 指向失败验证 run）。验证分支的检查名即 `_selected_tests.yaml` 的内层 job 名，vLLM 版本从 job 日志的 vllm checkout 行与 artifact 名双通道提取。
+- **baseline 回写**：`--rebase` / `--resolve-review` / `--fix` 成功推送后，把分支 `--force-with-lease` 回写到 fork 的 `main2main_baseline`（与 `pr_ci_monitor` 同理：让次日日跑继承修复而不是重演同一冲突）。带级别守卫——仅当分支的 vLLM 同步级别（解析分支上 `main2main: sync vllm upstream (old...new)` 标记）≥ baseline 当前级别才覆盖：相等直接写，不等时由 vLLM 的 compare API 判定（`ahead` 才写），在飞的旧 PR 任务或已被新日跑取代的 PR 都不会把 baseline 拉回去；fetch/push 失败只记日志，不影响已推上 PR 的修复。
+- **env 契约**：`GH_TOKEN`（api）、`MAIN2MAIN_PUSH_TOKEN`（仅 git push 用）、`MAIN2MAIN_MODEL`、`MAIN2MAIN_GIT_NAME`/`MAIN2MAIN_GIT_EMAIL`。
 
 ---
 

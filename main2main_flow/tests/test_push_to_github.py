@@ -1,6 +1,7 @@
 """Baseline ref + PR target wiring of push_to_github / flow.push_to_github."""
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -335,3 +336,128 @@ def test_flow_push_skips_without_repo(monkeypatch) -> None:
     monkeypatch.delenv("PR_REPO", raising=False)
     f = flow_mod.Main2MainFlow()
     assert f.push_to_github() == "SKIP_PUSH"
+
+
+# ---- _close_old_main2main_prs: ready-for-review PRs are merge candidates ----
+
+class _GhResult:
+    """CompletedProcess-shaped stand-in for a mocked ``gh`` call."""
+
+    def __init__(self, returncode: int = 0, stdout: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = ""
+
+
+def test_close_keeps_ready_pr_but_closes_drafts(monkeypatch) -> None:
+    # A PR promoted out of draft (isDraft false) is being prepared for merge:
+    # the daily run must not close it, only the still-draft PRs.
+    prs = [
+        {"number": 101, "title": "[Misc]feat: adapt to vLLM main (aaaaaaaa)", "isDraft": True},
+        {"number": 102, "title": "[Misc]feat: adapt to vLLM main (bbbbbbbb)", "isDraft": False},
+        {"number": 100, "title": "[Misc]feat: adapt to vLLM main (cccccccc)", "isDraft": True},
+    ]
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        args = list(cmd)
+        calls.append(args)
+        if "pr" in args and "list" in args:
+            return _GhResult(stdout=json.dumps(prs))
+        return _GhResult()
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    push_to_github._close_old_main2main_prs("org/repo", "100")
+
+    closed = [a for a in calls if "close" in a]
+    assert [a[a.index("close") + 1] for a in closed] == ["101"]
+    # The ready PR gets no "Superseded by" comment either.
+    assert not any("comment" in a and "102" in a for a in calls)
+
+
+def test_close_skips_when_pr_list_fails(monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _GhResult(returncode=1)
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    push_to_github._close_old_main2main_prs("org/repo", "100")
+
+    # A failed discovery list must not close anything.
+    assert not any("close" in a for a in calls)
+
+
+# ---- _delete_old_main2main_branches: ready-PR head branches are protected ----
+
+def test_delete_branches_keeps_ready_pr_head(monkeypatch, tmp_path: Path) -> None:
+    # The newest 3 auto branches survive via keep_n; the ready PR's branch is
+    # the OLDEST and must still survive because its PR is a merge candidate.
+    fork_branches = [
+        "main2main_auto_20261207", "main2main_auto_20261206",
+        "main2main_auto_20261205", "main2main_auto_20261204",
+        "main2main_auto_20261203", "main2main_baseline",
+    ]
+    ready = [{"headRefName": "main2main_auto_20261203", "isDraft": False}]
+    deleted: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        args = list(cmd)
+        if "pr" in args and "list" in args:
+            return _GhResult(stdout=json.dumps(ready))
+        if "api" in args:
+            return _GhResult(stdout="\n".join(fork_branches))
+        return _GhResult()
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github, "_push_via_proxy",
+                        lambda ascend, fork, refspec, *a, **kw:
+                        deleted.append(refspec))
+    push_to_github._delete_old_main2main_branches(
+        tmp_path, "org/fork", github_repo="org/repo", keep_n=3)
+
+    # Newest 3 kept by keep_n, the ready PR's old head kept by protection;
+    # only the unprotected 20261204 goes.
+    assert deleted == [":refs/heads/main2main_auto_20261204"]
+
+
+def test_delete_branches_skips_when_ready_lookup_fails(monkeypatch, tmp_path: Path) -> None:
+    # The protection query failed: deleting blindly could strand a merge
+    # candidate, so the whole cleanup is skipped.
+    deleted: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        args = list(cmd)
+        if "pr" in args and "list" in args:
+            return _GhResult(returncode=1)
+        if "api" in args:
+            return _GhResult(stdout="main2main_auto_20261207\nmain2main_auto_20261206\n")
+        return _GhResult()
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github, "_push_via_proxy",
+                        lambda ascend, fork, refspec, *a, **kw:
+                        deleted.append(refspec))
+    push_to_github._delete_old_main2main_branches(
+        tmp_path, "org/fork", github_repo="org/repo", keep_n=0)
+
+    assert deleted == []
+
+
+def test_delete_branches_without_repo_keeps_legacy_path(monkeypatch, tmp_path: Path) -> None:
+    # github_repo empty (e.g. ad-hoc local use): behave like the old cleanup.
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _GhResult(stdout="main2main_auto_20261207\n")
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github, "_push_via_proxy",
+                        lambda ascend, fork, refspec, *a, **kw: None)
+    push_to_github._delete_old_main2main_branches(tmp_path, "org/fork", keep_n=0)
+
+    # No gh pr list happened, and the fork branch listing still ran.
+    assert not any("list" in a for a in calls)
+    assert any("api" in a and any("branches" in arg for arg in a) for a in calls)
