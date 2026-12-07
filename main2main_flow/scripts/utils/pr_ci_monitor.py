@@ -70,6 +70,15 @@ _CONTENT_SIGS = ("=== FAILURES", "=== ERRORS", "AssertionError",
 # rerun budget and ended as "exhausted" instead of an adapter-fix round.
 _MYPY_ERROR_RE = re.compile(r"\.py:\d+: error:")
 
+# Every selected-tests job runs `pytest -sv --color=yes`
+# (run_selected_tests.sh), so the very markers above arrive wrapped in ANSI
+# SGR sequences: "\x1b[31mFAILED\x1b[0m tests/..." matches neither "FAILED "
+# nor any line-anchored regex.  That made a real cpu-ut failure (PR 24841,
+# run 47834326521) look signature-less, and the failed-test parser return no
+# target at all.  Strip ANSI before every signature/regex read; the raw log
+# stays on disk untouched for the adapter.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 # Ascend-tree python paths for own-diff triage (CI logs carry the runner's
 # absolute prefix; the regex matches the repo-relative suffix).  Only
 # failure-attribution lines count — job logs also print the full
@@ -109,6 +118,20 @@ def _gh_api(path: str) -> dict:
     return json.loads(r.stdout)
 
 
+def _gh_api_pages(path: str) -> list[dict]:
+    """gh api --paginate --slurp wrapper: every page as a dict.
+
+    A head sha with more than 100 check-runs silently lost entries with the
+    bare ``per_page=100`` call.
+    """
+    r = subprocess.run(["gh", "api", path, "--paginate", "--slurp"],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"gh api {path} failed: {r.stderr.strip()[-300:]}")
+    return json.loads(r.stdout) or []
+
+
 def _parse_pr_url(pr_url: str) -> tuple[str, str]:
     """'https://github.com/o/r/pull/12' -> ('o/r', '12')."""
     m = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", pr_url)
@@ -126,14 +149,59 @@ def _pr_closed(pr: dict) -> bool:
 
 
 def _check_runs(repo: str, sha: str) -> list[dict]:
-    data = _gh_api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
-    return data.get("check_runs", [])
+    pages = _gh_api_pages(
+        f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
+    return [check for page in pages for check in page.get("check_runs", [])]
 
 
 def _parse_details_url(url: str) -> tuple[str, str]:
     """.../actions/runs/<run_id>/job/<job_id> -> (run_id, job_id)."""
     m = re.search(r"/actions/runs/(\d+)/job/(\d+)", url or "")
     return (m.group(1), m.group(2)) if m else ("", "")
+
+
+def check_order(check: dict) -> tuple[str, int]:
+    """Ordering key for superseded check-runs: (start time, numeric run id).
+
+    Run ids grow monotonically, so they are the fallback when GitHub omits
+    the timestamps (and they keep the ordering stable in unit tests).
+    """
+    _, run_id = _parse_details_url(check.get("details_url", ""))
+    return (check.get("started_at") or check.get("completed_at") or "",
+            int(run_id) if run_id.isdigit() else 0)
+
+
+def collapse_superseded(checks: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Keep only the newest attempt of each check name.
+
+    One head sha collects a check-run per workflow run: the automatic push
+    run, a ``/run`` dispatch and the current attempt all share a name.  The
+    superseded ones end ``cancelled`` and their logs are useless, so treating
+    them as failures drowned the single real failure (PR 24841 run
+    47834326521: 6 of 7 "failures" came from a run that had been replaced).
+
+    When the newest attempt itself was cancelled, the newest settled
+    (non-cancelled) attempt speaks for that name instead — a cancelled head
+    run must not hide the failure it superseded.  Names whose every attempt
+    was cancelled are dropped by the caller.
+
+    Returns ``(current, superseded)``.
+    """
+    by_name: dict[str, list[dict]] = {}
+    for check in checks:
+        by_name.setdefault(check.get("name", ""), []).append(check)
+    current: list[dict] = []
+    superseded: list[dict] = []
+    for group in by_name.values():
+        ordered = sorted(group, key=check_order)
+        newest = ordered[-1]
+        if newest.get("conclusion") == "cancelled":
+            settled = [c for c in ordered if c.get("conclusion") != "cancelled"]
+            if settled:
+                newest = settled[-1]
+        current.append(newest)
+        superseded.extend(check for check in group if check is not newest)
+    return current, superseded
 
 
 def _fetch_job_logs(repo: str, job_id: str, dest: Path) -> str:
@@ -148,8 +216,28 @@ def _fetch_job_logs(repo: str, job_id: str, dest: Path) -> str:
     return text
 
 
+def strip_ansi(text: str) -> str:
+    """Drop ANSI escape sequences from one CI log.
+
+    Every selected-tests job runs ``pytest --color=yes``; signature and
+    failure-parsing code must read the stripped text (the raw log stays on
+    disk untouched for the adapter to read).
+    """
+    return _ANSI_RE.sub("", text or "")
+
+
 def classify_log(text: str) -> str:
-    """Signature-classify one failing job log: rebase|csrc|content|infra."""
+    """Signature-classify one failing job log: rebase|csrc|content|infra|unknown.
+
+    ``unknown`` means the log could not be read at all (a failed download, an
+    empty capture).  It must never collapse into ``infra``: "the evidence was
+    unavailable" and "the evidence says environment" are different verdicts,
+    and conflating them made ``/main2main --fix`` call a real cpu-ut failure
+    unfixable (PR 24841).
+    """
+    text = strip_ansi(text)
+    if not text.strip():
+        return "unknown"
     if _CSRC_SIG in text:
         return "csrc"
     if any(sig in text for sig in _REBASE_SIGS):
@@ -166,7 +254,7 @@ def classify_log(text: str) -> str:
 def extract_failure_files(text: str) -> list[str]:
     """Repo-relative .py paths of likely root causes inside a CI log."""
     seen: list[str] = []
-    for line in text.splitlines():
+    for line in strip_ansi(text).splitlines():
         m = (_FRAME_RE.search(line) or _MARK_RE.search(line)
              or _MYPY_RE.search(line))
         if m and m.group("path") not in seen:
@@ -341,8 +429,15 @@ def _await_terminal(repo: str, head: str, *, deadline: float,
         runs = _check_runs(repo, head)
         if runs:
             if all(c.get("status") == "completed" for c in runs):
-                failing = [c for c in runs
-                           if c.get("conclusion") not in _IGNORED_CONCLUSIONS]
+                current, superseded = collapse_superseded(runs)
+                if superseded:
+                    ts_print(f"[pr-ci-watch] {len(superseded)} superseded "
+                             "check-run(s) ignored (older attempt of the "
+                             "same check)")
+                failing = [c for c in current
+                           if c.get("status") == "completed"
+                           and c.get("conclusion") not in _IGNORED_CONCLUSIONS
+                           and c.get("conclusion") != "cancelled"]
                 return "terminal", failing
         elif time.monotonic() > grace_end:
             wf = _gh_api(f"repos/{repo}/actions/runs"
@@ -550,15 +645,24 @@ def watch_and_fix(pr_url: str, ascend_path: str | Path,
                     break
                 continue
 
-            # All failures infra-shaped -> one budgeted rerun of the same
-            # run's failed jobs; same head sha, next round re-polls it.
-            if all(s == "infra" for s in sigs.values()):
+            # All failures infra-shaped (or unreadable) -> one budgeted rerun
+            # of the same run's failed jobs; same head sha, next round
+            # re-polls it.  An unreadable log is reported as such: a rerun is
+            # still the honest next step, but it is not an "environment"
+            # verdict.
+            if all(s in ("infra", "unknown") for s in sigs.values()):
                 if rerun_left <= 0:
                     status = "exhausted"
                     break
                 rerun_left -= 1
                 _rerun_failed(actionable)
-                actions.append(f"round-{round_no}:rerun")
+                unreadable = [n for n, s in sigs.items() if s == "unknown"]
+                if unreadable:
+                    ts_print("[pr-ci-watch] no usable log for: "
+                             + ", ".join(unreadable))
+                    actions.append(f"round-{round_no}:rerun(log-unavailable)")
+                else:
+                    actions.append(f"round-{round_no}:rerun")
                 continue
 
             # Content failures: own-diff triage over the failing jobs.

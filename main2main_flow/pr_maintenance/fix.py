@@ -6,9 +6,15 @@
     Collect the failing jobs of the PR head (round 1) or of the previous
     round's targeted-verification run (round 2+), fetch their logs and
     ``selected-test-logs-*`` artifacts, and classify them with the daily
-    watcher's signatures.  Rebase/csrc signatures are redirected to
-    ``--rebase``; infra failures are reported only (reruns have their own
-    commands); content failures carry on.
+    watcher's signatures.  Only the newest attempt of each check name is
+    considered — a superseded run is ``cancelled`` and its log is gone, so
+    six stale entries must not drown the one real failure (PR 24841 run
+    47834326521).  The artifact bundle is fetched BEFORE the infra verdict
+    (it is the only evidence when the job-log download fails), CI logs are
+    ANSI-stripped before any signature/target regex, and a log that could
+    not be read is ``unknown`` — never "environmental".  Rebase/csrc
+    signatures are redirected to ``--rebase``; infra failures are reported
+    only (reruns have their own commands); content failures carry on.
 ``apply``
     Run one agent over the evidence, restore the CI configuration it must
     not touch, auto-fix and verify ruff plus the repo's pre-commit hooks,
@@ -82,6 +88,23 @@ COMMAND_JOBS = {"discover", "authorize", "react", "run", "fix-retry"}
 
 IGNORED_CONCLUSIONS = {"success", "neutral", "skipped"}
 AGGREGATOR_MARKERS = ("ci-gate",)
+# A cancelled check-run is never actionable: it means the run was replaced
+# (or a sibling job failed and this one never ran).  Its log is empty, so
+# classifying it used to add pure noise to every round.
+NON_ACTIONABLE_CONCLUSIONS = IGNORED_CONCLUSIONS | {"cancelled"}
+# Job names of the checks that actually execute pytest.  A content failure
+# in one of them must yield at least one routable target, or the "verify
+# before write-back" promise silently degrades to push-unverified.  The
+# markers are deliberately concrete: the workflow itself is called "E2E", so
+# every check-run name starts with "E2E / " — matching "e2e" would sweep in
+# `E2E / pre-commit`, whose findings never carry a pytest target.
+TEST_JOB_MARKERS = ("cpu-ut", "card-(part", "run-selected-tests")
+# The artifact bundle of one cpu-ut batch can be large (PR 24841's was a
+# 7.5 MB pytest log); cap the download so an oversized bundle degrades to
+# job-log-only evidence instead of killing the round.
+ARTIFACT_LIMIT_ENV = "MAIN2MAIN_FIX_MAX_ARTIFACT_MB"
+DEFAULT_MAX_ARTIFACT_MB = 512
+_ARTIFACT_TEXT_LIMIT = 4 * 1024 * 1024
 
 # "  FAILED: tests/e2e/foo.py::test_bar" — run_selected_tests.sh's
 # === TEST SUMMARY === block.
@@ -100,6 +123,18 @@ _ARTIFACT_VERSION_RE = re.compile(r"^selected-test-logs-vllm-(v[0-9][0-9A-Za-z.]
 # that fails without any banner is an environment/setup failure, not a code
 # finding (a hook that could not install never reports "- Hook id:").
 _HOOK_FAILURE_RE = re.compile(r"^- Hook id: ", re.M)
+
+
+def _monitor():
+    """The shared check-run/signature helpers, imported lazily.
+
+    ``pr_ci_monitor`` pulls the PR-push plumbing, which the CLI's rebase and
+    review commands never need; resolving the module at call time also keeps
+    ``monkeypatch.setattr(pr_ci_monitor, "classify_log", ...)`` effective.
+    """
+    from main2main_flow.scripts.utils import pr_ci_monitor
+
+    return pr_ci_monitor
 
 
 def _parse_details_url(url: str) -> tuple[str, str]:
@@ -125,7 +160,15 @@ def _sanitize_target(target: str) -> str:
 
 
 def _extract_failed_targets(text: str) -> list[str]:
-    """Failed pytest targets named in one job log, deduplicated in order."""
+    """Failed pytest targets named in one log, deduplicated in order.
+
+    ANSI is stripped first: ``run_selected_tests.sh`` runs
+    ``pytest -sv --color=yes``, so the real line is
+    ``\\x1b[31mFAILED\\x1b[0m tests/...`` and a ``^FAILED`` regex never fires.
+    Missing that made every round produce zero targets and therefore no
+    targeted verification at all (PR 24841).
+    """
+    text = _monitor().strip_ansi(text)
     found = [m.group(1) for m in _SUMMARY_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_FAILED_RE.finditer(text)]
     return [t for t in dict.fromkeys(found) if t.startswith("tests/")]
@@ -133,7 +176,7 @@ def _extract_failed_targets(text: str) -> list[str]:
 
 def _extract_vllm_ref(text: str) -> str:
     """The vLLM ref a selected-tests job installed, from its checkout log."""
-    match = _VLLM_REF_RE.search(text)
+    match = _VLLM_REF_RE.search(_monitor().strip_ansi(text))
     return match.group(1) if match else ""
 
 
@@ -145,25 +188,79 @@ def _tail(text: str, lines: int = 30, width: int = 300) -> list[str]:
 # --- GitHub evidence plumbing (all through the bot PAT) ---
 
 
-def _download_job_log(repo: str, job_id: str, dest: Path) -> str:
-    """Download one job's log into *dest*; returns the text (empty on error)."""
-    result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"],
-        capture_output=True,
-        text=True,
-        timeout=300,
+def _download_job_log(repo: str, job_id: str, dest: Path) -> tuple[str, str]:
+    """Download one job's log into *dest*; returns ``(text, fetch_detail)``.
+
+    ``gh api .../jobs/{id}/logs`` streams through a redirect the runner
+    container's proxy can refuse, so a failure is retried once through a
+    second endpoint and then *reported*.  It used to return an empty string
+    silently, and ``classify_log("")`` called that "infra" — which is how
+    ``/main2main --fix`` declared a real cpu-ut failure environmental
+    (PR 24841, job 146708240393).  The failure detail travels with the
+    record into ``scan.json``.
+    """
+    text = ""
+    detail = "no job id in the check-run"
+    if not job_id:
+        dest.write_text("", encoding="utf-8")
+        print(f"[main2main-pr] job log (no id): 0 byte(s) — {detail}",
+              file=sys.stderr)
+        return "", detail
+
+    attempts = (
+        (["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"], True),
+        (["gh", "run", "view", "--repo", repo, "--job", job_id, "--log"],
+         False),
     )
-    text = result.stdout if result.returncode == 0 else ""
+    problems: list[str] = []
+    for index, (command, require_zero) in enumerate(attempts, start=1):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            problems.append(f"attempt {index}: {exc}")
+            continue
+        # `gh run view` exits non-zero for a failed run while still printing
+        # the log, so only the API attempt requires a zero exit.
+        candidate = result.stdout or ""
+        if candidate.strip() and (result.returncode == 0 or not require_zero):
+            text = candidate
+            break
+        problems.append(
+            f"attempt {index}: exit {result.returncode}: "
+            f"{(result.stderr or '').strip()[-300:] or 'empty output'}")
+    if text:
+        detail = "" if not problems else f"recovered on attempt {len(problems) + 1}"
+    else:
+        detail = "; ".join(problems) or "empty output"
     dest.write_text(text, encoding="utf-8")
-    return text
+    print(
+        f"[main2main-pr] job log {job_id}: {len(text)} byte(s)"
+        + (f" — {detail}" if detail else ""),
+        file=sys.stderr,
+    )
+    return text, detail
+
+
+def _check_runs(repo: str, sha: str) -> list[dict]:
+    """Every check-run on *sha*, across all pages.
+
+    ``per_page=100`` without pagination silently dropped entries once a sha
+    accumulated more than 100 check-runs (several runs per sha is normal
+    here: the automatic push run, a ``/run`` dispatch, the fix chain).
+    """
+    pages = gh_json(
+        [f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
+         "--paginate", "--slurp"]
+    )
+    return [check for page in pages for check in page.get("check_runs", [])]
 
 
 def _await_checks(repo: str, sha: str, wait_minutes: int) -> list[dict] | None:
     """Poll the head's check-runs until terminal; None while still running."""
     deadline = time.monotonic() + wait_minutes * 60
     while True:
-        data = gh_json([f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
-        runs = data.get("check_runs", [])
+        runs = _check_runs(repo, sha)
         if runs and all(check.get("status") == "completed" for check in runs):
             return runs
         if time.monotonic() >= deadline:
@@ -171,11 +268,13 @@ def _await_checks(repo: str, sha: str, wait_minutes: int) -> list[dict] | None:
         time.sleep(SCAN_POLL_SECONDS)
 
 
-def _failed_from_checks(checks: list[dict]) -> list[dict]:
-    """Completed failing non-aggregator check-runs as plain job records."""
+def _candidate_failures(checks: list[dict]) -> list[dict]:
+    """Completed, actionable, non-aggregator check-runs as plain job records."""
     failed = []
     for check in checks:
-        if check.get("status") != "completed" or check.get("conclusion") in IGNORED_CONCLUSIONS:
+        if check.get("status") != "completed":
+            continue
+        if check.get("conclusion") in NON_ACTIONABLE_CONCLUSIONS:
             continue
         name = check.get("name", "")
         if any(marker in name.lower() for marker in AGGREGATOR_MARKERS):
@@ -183,6 +282,30 @@ def _failed_from_checks(checks: list[dict]) -> list[dict]:
         run_id, job_id = _parse_details_url(check.get("details_url", ""))
         failed.append({"name": name, "run_id": run_id, "job_id": job_id, "conclusion": check.get("conclusion")})
     return failed
+
+
+def _split_failures(checks: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """(actionable failures, superseded checks, cancelled-only checks).
+
+    ``collapse_superseded`` keeps one attempt per check name.  Whatever it
+    dropped is pure noise — those runs were replaced, they end ``cancelled``
+    and their logs are gone (PR 24841: 6 of the 7 "failures" on the head came
+    from a superseded run).  A name whose only attempt was cancelled is no
+    evidence either, but it must not be reported as "green" — hence the third
+    bucket.
+    """
+    current, superseded = _monitor().collapse_superseded(checks)
+    cancelled = [check for check in current if check.get("conclusion") == "cancelled"]
+    return _candidate_failures(current), superseded, cancelled
+
+
+def _failed_from_checks(checks: list[dict]) -> list[dict]:
+    """Completed failing non-aggregator check-runs, newest attempt per name.
+
+    Superseded attempts (older runs of the same check) are dropped: they are
+    ``cancelled`` by definition and their logs are gone.
+    """
+    return _split_failures(checks)[0]
 
 
 def _failed_from_run(repo: str, run_id: str) -> list[dict]:
@@ -197,14 +320,13 @@ def _failed_from_run(repo: str, run_id: str) -> list[dict]:
     sha = run.get("head_sha", "")
     if not sha:
         return []
-    data = gh_json([f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
     failed = []
-    for check in data.get("check_runs", []):
+    for check in _check_runs(repo, sha):
         # The chain's own write-back job is still running while it dispatches
         # the next round; an in-flight job is never evidence of anything.
         if check.get("status") != "completed":
             continue
-        if check.get("conclusion") in IGNORED_CONCLUSIONS:
+        if check.get("conclusion") in NON_ACTIONABLE_CONCLUSIONS:
             continue
         name = check.get("name", "")
         if name.startswith(CHAIN_JOB_PREFIX) or name in COMMAND_JOBS:
@@ -243,9 +365,230 @@ def _target_log_paths(target: str, artifacts_root: Path) -> list[str]:
         return []
     sanitized = _sanitize_target(target)
     return sorted(
-        f"{EVIDENCE_SUBDIR}/artifacts/{p.relative_to(artifacts_root)}"
+        f"{EVIDENCE_SUBDIR}/artifacts/{p.relative_to(artifacts_root).as_posix()}"
         for p in artifacts_root.rglob(f"*-{sanitized}.log")
     )
+
+
+def _artifact_limit_mb() -> int:
+    try:
+        return int(os.getenv(ARTIFACT_LIMIT_ENV, "") or DEFAULT_MAX_ARTIFACT_MB)
+    except ValueError:
+        return DEFAULT_MAX_ARTIFACT_MB
+
+
+def _collect_artifacts(run_ids: set[str], artifacts_root: Path) -> list[str]:
+    """Download every failing run's ``selected-test-logs-*`` bundle.
+
+    Runs before any verdict is reached.  The bundle is the complete pytest
+    output; the job log is the channel that a proxy/redirect can eat.  PR
+    24841 shipped a green artifact and an empty job log, and the old order
+    (verdict first, artifact only for already-content records) meant the one
+    usable piece of evidence was never fetched.
+
+    Layout: ``artifacts/run-<run_id>/<artifact name>/...`` — the artifact name
+    repeats across runs, so a flat layout silently overwrote one run's logs
+    with another's.
+    """
+    notes: list[str] = []
+    if artifacts_root.exists():
+        shutil.rmtree(artifacts_root)
+    limit_bytes = _artifact_limit_mb() * 1024 * 1024
+    total = 0
+    for run_id in sorted(run_ids):
+        try:
+            artifacts = [
+                artifact
+                for artifact in _list_artifacts(GITHUB_REPO, run_id)
+                if str(artifact.get("name", "")).startswith("selected-test-logs")
+            ]
+        except (RuntimeError, OSError) as exc:
+            notes.append(f"run {run_id}: artifact list failed ({exc})")
+            print(f"[main2main-pr] {notes[-1]}", file=sys.stderr)
+            continue
+        if not artifacts:
+            notes.append(f"run {run_id}: no selected-test-logs artifact")
+            print(f"[main2main-pr] {notes[-1]}", file=sys.stderr)
+            continue
+        downloaded_here = 0
+        for artifact in artifacts:
+            size = int(artifact.get("size_in_bytes") or 0)
+            if limit_bytes and total + size > limit_bytes:
+                notes.append(
+                    f"run {run_id}: {artifact['name']} skipped ({size} byte(s) > "
+                    f"{ARTIFACT_LIMIT_ENV}={_artifact_limit_mb()}MB budget)"
+                )
+                print(f"[main2main-pr] {notes[-1]}", file=sys.stderr)
+                continue
+            try:
+                _download_artifact(GITHUB_REPO, artifact["id"], artifacts_root / f"run-{run_id}" / artifact["name"])
+            except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
+                notes.append(f"run {run_id}: {artifact['name']} download failed ({exc})")
+                print(f"[main2main-pr] {notes[-1]}", file=sys.stderr)
+                continue
+            total += size
+            downloaded_here += 1
+        print(
+            f"[main2main-pr] run {run_id}: {downloaded_here}/{len(artifacts)} artifact(s), {total} byte(s) so far",
+            file=sys.stderr,
+        )
+    return notes
+
+
+def _record_artifact_dirs(record: dict, artifacts_root: Path) -> list[Path]:
+    """The artifact bundles that belong to one failed job of one run."""
+    run_id = record.get("run_id") or ""
+    run_dir = artifacts_root / f"run-{run_id}"
+    if not run_id or not run_dir.is_dir():
+        return []
+    dirs = sorted(path for path in run_dir.iterdir() if path.is_dir())
+    if len(dirs) > 1:
+        # Same run, several matrix jobs: match the vLLM ref first, then the
+        # partition ("cpu-ut card-(part 1-1)" <-> "...-cpu-0card-1-1").
+        version = _NAME_VERSION_RE.search(record.get("name", ""))
+        if version:
+            narrowed = [path for path in dirs if f"-vllm-{version.group(1)}-" in path.name]
+            dirs = narrowed or dirs
+        partition = re.search(r"part (\d+-\d+)", record.get("name", ""))
+        if partition and len(dirs) > 1:
+            narrowed = [path for path in dirs if path.name.endswith(f"-{partition.group(1)}")]
+            dirs = narrowed or dirs
+    return dirs
+
+
+def _artifact_text(dirs: list[Path]) -> str:
+    """Concatenated log text of the given artifact bundles.
+
+    A batch log can be several MB and the pytest summary naming the failed
+    tests sits at the END of it, so the cap keeps the head AND the tail —
+    truncating only the head would drop the one actionable part (PR 24841's
+    `1-cpu-ut.log` is 7.5 MB with the summary at line 57k).
+    """
+    chunks: list[str] = []
+    for directory in dirs:
+        for path in sorted(directory.rglob("*.log")):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if len(text) > _ARTIFACT_TEXT_LIMIT:
+                half = _ARTIFACT_TEXT_LIMIT // 2
+                text = text[:half] + "\n…[truncated]…\n" + text[-half:]
+            chunks.append(text)
+    return "\n".join(chunks)
+
+
+def _upgrade_from_artifacts(record: dict, artifacts_root: Path, classify_log) -> None:
+    """Re-classify an unreadable/signature-less record from its artifact.
+
+    Only an upgrade is accepted: an artifact that says nothing cannot turn a
+    readable "infra" verdict into "unknown".  ``artifact_text`` joins the
+    record's evidence so target extraction and the digest see it.
+    """
+    dirs = _record_artifact_dirs(record, artifacts_root)
+    if not dirs:
+        return
+    record["artifact_logs"] = [
+        f"{EVIDENCE_SUBDIR}/artifacts/{path.relative_to(artifacts_root).as_posix()}"
+        for directory in dirs
+        for path in sorted(directory.rglob("*.log"))
+    ]
+    if record["classification"] not in ("infra", "unknown"):
+        return
+    text = _artifact_text(dirs)
+    upgraded = classify_log(text)
+    print(
+        f"[main2main-pr] {record['name']}: job log {record.get('bytes', 0)} byte(s) "
+        f"({record['classification']}) -> artifact {len(text)} byte(s) ({upgraded})",
+        file=sys.stderr,
+    )
+    if upgraded in ("content", "rebase", "csrc"):
+        record["classification"] = upgraded
+        record["artifact_text"] = text
+        record["log_source"] = "artifact"
+        record["fetch_error"] = record.get("fetch_error") or "job log unreadable; classified from the artifact"
+
+
+def _record_text(record: dict) -> str:
+    """Every readable line of evidence for one job (job log + artifact logs)."""
+    return "\n".join(part for part in (record.get("log_text"), record.get("artifact_text")) if part)
+
+
+def _is_test_job(name: str) -> bool:
+    return any(marker in (name or "").lower() for marker in TEST_JOB_MARKERS)
+
+
+def _job_evidence(records: list[dict]) -> list[dict]:
+    """Per-job diagnostics that survive the round even when nothing is fixed."""
+    return [
+        {
+            "name": record.get("name", ""),
+            "run_id": record.get("run_id", ""),
+            "job_id": record.get("job_id", ""),
+            "conclusion": record.get("conclusion", ""),
+            "classification": record.get("classification", ""),
+            "source": record.get("log_source") or ("job-log" if record.get("bytes") else ""),
+            "bytes": record.get("bytes", 0),
+            "fetch_error": record.get("fetch_error", ""),
+        }
+        for record in records
+    ]
+
+
+def _write_scan_evidence(
+    evidence: Path,
+    payload: dict,
+    records: list[dict],
+    superseded: list[dict],
+    cancelled: list[dict],
+) -> None:
+    """Write ``scan.json`` plus a human-readable ``summary.md``.
+
+    Written on EVERY outcome, including "nothing actionable": the old
+    ``has_fixables == false`` path left no artifact at all, so a misclassified
+    round could not be investigated afterwards (PR 24841).
+    """
+    evidence.mkdir(parents=True, exist_ok=True)
+    document = {
+        **payload,
+        "jobs": _job_evidence(records),
+        "superseded": [
+            {
+                "name": check.get("name", ""),
+                "conclusion": check.get("conclusion", ""),
+                "details_url": check.get("details_url", ""),
+            }
+            for check in superseded
+        ],
+        "cancelled": [check.get("name", "") for check in cancelled],
+    }
+    (evidence / "scan.json").write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    lines = [
+        f"# main2main fix scan — PR {payload.get('pr')} round {payload.get('round')}",
+        "",
+        f"- head sha: `{payload.get('head_sha', '')}`",
+        f"- has fixables: `{payload.get('has_fixables')}`",
+        f"- failed checks examined: {len(records)}",
+        "",
+        "| check | conclusion | classification | source | bytes | fetch error |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for entry in document["jobs"]:
+        lines.append(
+            f"| {entry['name']} | {entry['conclusion']} | {entry['classification']} | "
+            f"{entry['source'] or '-'} | {entry['bytes']} | {entry['fetch_error'] or '-'} |"
+        )
+    if document["superseded"]:
+        lines += ["", "## Superseded check-runs (older attempt, not evidence)"]
+        lines += [f"- {entry['name']} ({entry['conclusion']})" for entry in document["superseded"]]
+    if document["cancelled"]:
+        lines += ["", "## Cancelled-only check names (no attempt completed)"]
+        lines += [f"- {name}" for name in document["cancelled"]]
+    if document.get("notes"):
+        lines += ["", "## Notes"]
+        lines += [f"- {note}" for note in document["notes"]]
+    (evidence / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 # --- Scan stage ---
@@ -258,14 +601,18 @@ def _build_digest(records: list[dict], infra: list[dict], notes: list[str], arti
         if record.get("vllm_ref"):
             lines.append(f"vllm ref under test: `{record['vllm_ref']}`")
         lines.append(f"full log: {record['log']}")
-        job_targets = _extract_failed_targets(record.get("log_text", ""))
+        if record.get("fetch_error") and not record.get("bytes"):
+            lines.append(f"job log unavailable: {record['fetch_error']}")
+        for path in record.get("artifact_logs", []):
+            lines.append(f"run log (pytest): {path}")
+        job_targets = _extract_failed_targets(_record_text(record))
         if job_targets:
             lines.append("failed targets: " + ", ".join(job_targets))
             for target in job_targets:
                 for path in _target_log_paths(target, artifacts_root):
                     lines.append(f"per-target log ({target}): {path}")
         lines.append("log tail:")
-        lines += _tail(record.get("log_text", ""))
+        lines += _tail(_record_text(record))
     if infra:
         lines += ["", "## Environmental failures (reported, not fixed)"]
         lines += [f"- {record['name']} ({record.get('conclusion', '?')})" for record in infra]
@@ -275,9 +622,33 @@ def _build_digest(records: list[dict], infra: list[dict], notes: list[str], arti
     return "\n".join(lines)
 
 
+def _scan_document(
+    pr: int,
+    round_no: int,
+    head_sha: str,
+    pr_branch: str,
+    has_fixables: bool,
+    infra: list[dict],
+    unknown: list[dict],
+    notes: list[str],
+    **extra,
+) -> dict:
+    return {
+        "pr": pr,
+        "round": round_no,
+        "head_sha": head_sha,
+        "pr_branch": pr_branch,
+        "has_fixables": has_fixables,
+        "infra_jobs": [record["name"] for record in infra],
+        "unknown_jobs": [record["name"] for record in unknown],
+        "notes": notes,
+        **extra,
+    }
+
+
 def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) -> int:
     """Collect and classify the round's failures; write the evidence."""
-    from main2main_flow.scripts.utils.pr_ci_monitor import classify_log
+    classify_log = _monitor().classify_log
 
     if not 1 <= round_no <= MAX_ROUNDS:
         comment(pr, f"[Bot]: main2main fix round {round_no} is outside the retry budget (1-{MAX_ROUNDS}).")
@@ -292,6 +663,8 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         return 1
 
     head_sha = pull["head"]["sha"]
+    superseded: list[dict] = []
+    cancelled: list[dict] = []
     if source_run_id:
         failed_jobs = _failed_from_run(GITHUB_REPO, source_run_id)
     else:
@@ -305,26 +678,54 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             )
             print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
             return 0
-        failed_jobs = _failed_from_checks(checks)
+        failed_jobs, superseded, cancelled = _split_failures(checks)
+        if superseded:
+            print(
+                f"[main2main-pr] {len(superseded)} superseded check(s) ignored "
+                "(an older attempt of the same check)",
+                file=sys.stderr,
+            )
+        if cancelled:
+            print(
+                f"[main2main-pr] {len(cancelled)} check(s) with no completed attempt: "
+                + ", ".join(str(check.get("name", "")) for check in cancelled),
+                file=sys.stderr,
+            )
 
     evidence = EVIDENCE_DIR
     logs_dir = evidence / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    records = []
+    records: list[dict] = []
     for job in failed_jobs:
         log_path = logs_dir / f"{_safe_name(job['name'])[:64]}-{job['job_id']}.log"
-        text = _download_job_log(GITHUB_REPO, job["job_id"], log_path) if job["job_id"] else ""
+        if job["job_id"]:
+            text, fetch_error = _download_job_log(GITHUB_REPO, job["job_id"], log_path)
+        else:
+            text, fetch_error = "", "no job id in the check-run"
+            log_path.write_text("", encoding="utf-8")
         records.append(
             {
                 **job,
                 "classification": classify_log(text),
                 "log_text": text,
                 "log": f"{EVIDENCE_SUBDIR}/logs/{log_path.name}",
+                "bytes": len(text),
+                "fetch_error": fetch_error,
             }
         )
 
+    # The pytest bundles are fetched for EVERY failing run, before any verdict
+    # is reached: they are the only evidence when the job-log download fails,
+    # and re-classifying from them is what turns a silent "environmental" into
+    # an actionable failure (PR 24841).
+    artifacts_root = evidence / "artifacts"
+    notes: list[str] = _collect_artifacts({r["run_id"] for r in records if r["run_id"]}, artifacts_root)
+    for record in records:
+        _upgrade_from_artifacts(record, artifacts_root, classify_log)
+
     blockers = [r for r in records if r["classification"] in ("rebase", "csrc")]
     infra = [r for r in records if r["classification"] == "infra"]
+    unknown = [r for r in records if r["classification"] == "unknown"]
     content = [r for r in records if r["classification"] == "content"]
 
     if blockers:
@@ -335,13 +736,45 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             "`/main2main --rebase` first; re-invoke `/main2main --fix` afterwards for "
             "whatever still fails.",
         )
+        _write_scan_evidence(
+            evidence,
+            _scan_document(pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes),
+            records,
+            superseded,
+            cancelled,
+        )
         print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
         return 0
+
     if not content:
+        document = _scan_document(pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes)
+        if unknown:
+            body = [
+                "[Bot]: main2main fix: the log of "
+                f"{len(unknown)} failing check(s) could not be read, so the failure could not "
+                "be classified:",
+                "",
+            ]
+            body += [
+                f"- {record['name']} (job {record.get('job_id') or '?'}: "
+                f"{record.get('fetch_error') or 'empty log'})"
+                for record in unknown
+            ]
+            body += [
+                "",
+                "This is NOT an environment verdict — the evidence was unavailable. The per-job "
+                "diagnostics are in the `fix-evidence` artifact; re-invoke `/main2main --fix` once "
+                "the logs are retrievable.",
+            ]
+            comment(pr, "\n".join(body))
+            _write_scan_evidence(evidence, document, records, superseded, cancelled)
+            print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
+            return 1
         if infra:
             body = [
-                "[Bot]: main2main fix: every failing check looks environmental — there is no "
-                "test or lint content to auto-fix.",
+                "[Bot]: main2main fix: the log of every failing check was readable and carries no "
+                "test or lint failure signature, so these look environmental (runner/setup) — "
+                "there is nothing to auto-fix:",
                 "",
             ]
             body += [f"- {record['name']} ({record.get('conclusion', '?')})" for record in infra]
@@ -351,40 +784,52 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             ]
             comment(pr, "\n".join(body))
         elif not records:
-            comment(pr, "[Bot]: main2main fix: CI on the PR head is green; nothing to do.")
+            names = [str(check.get("name", "")) for check in superseded]
+            if cancelled:
+                body = [
+                    "[Bot]: main2main fix: no actionable failure — the check(s) below never "
+                    "completed (every attempt was cancelled or replaced), so their state is not "
+                    "evidence:",
+                    "",
+                ]
+                body += [f"- {check.get('name', '')}" for check in cancelled]
+                if names:
+                    body += ["", "Superseded earlier attempts: " + ", ".join(names)]
+                body += [
+                    "",
+                    "This is not a green verdict. Re-invoke `/main2main --fix` once the latest run finishes.",
+                ]
+                comment(pr, "\n".join(body))
+            elif names:
+                body = [
+                    "[Bot]: main2main fix: no actionable failure — the earlier failing attempt(s) "
+                    "were replaced by a newer run of the same check:",
+                    "",
+                ]
+                body += [f"- {name}" for name in names]
+                comment(pr, "\n".join(body))
+            else:
+                comment(pr, "[Bot]: main2main fix: CI on the PR head is green; nothing to do.")
+        _write_scan_evidence(evidence, document, records, superseded, cancelled)
         print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
         return 0
-
-    # The per-target logs of the failed runs (dual-channel evidence: job logs
-    # can be truncated; the artifacts always carry the full pytest output).
-    # This channel is best-effort — a download failure degrades the evidence,
-    # it must not kill the round.
-    run_ids = sorted({r["run_id"] for r in content if r["run_id"]})
-    artifacts_root = evidence / "artifacts"
-    for run_id in run_ids:
-        try:
-            for artifact in _list_artifacts(GITHUB_REPO, run_id):
-                if str(artifact.get("name", "")).startswith("selected-test-logs"):
-                    _download_artifact(GITHUB_REPO, artifact["id"], artifacts_root / artifact["name"])
-        except (RuntimeError, OSError) as exc:
-            print(f"[main2main-pr] artifact download for run {run_id} failed: {exc}", file=sys.stderr)
 
     targets: list[str] = []
     precommit_failed = False
     vllm_refs: list[str] = []
-    notes: list[str] = []
     for record in content:
-        targets.extend(_extract_failed_targets(record["log_text"]))
+        text = _record_text(record)
+        targets.extend(_extract_failed_targets(text))
         precommit_failed = precommit_failed or "pre-commit" in record["name"].lower()
         # The job name's matrix value is the primary source (the chain's own
         # verify jobs are named for it); the checkout log is the fallback for
         # upstream jobs whose names predate the convention.
         name_match = _NAME_VERSION_RE.search(record["name"])
-        vllm_ref = name_match.group(1) if name_match else _extract_vllm_ref(record["log_text"])
+        vllm_ref = name_match.group(1) if name_match else _extract_vllm_ref(text)
         if vllm_ref:
             record["vllm_ref"] = vllm_ref
             vllm_refs.append(vllm_ref)
-        if "PR title must contain" in record["log_text"]:
+        if "PR title must contain" in text:
             notes.append(
                 "the PR title lacks a required prefix ([BugFix], [Feature], ...) — rename the "
                 "PR, the agent cannot fix that"
@@ -397,20 +842,58 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
                 vllm_refs.append(match.group(1))
     vllm_versions = list(dict.fromkeys(vllm_refs))
 
+    # Never publish an unverified fix: a content failure of a test job with no
+    # parsable pytest target makes `has_targets=false`, which skips the verify
+    # job, and write-back treats "skipped" as green — a silent unverified push
+    # (PR 24841).  Content with neither targets nor pre-commit findings has no
+    # local gate either, so it is refused for the same reason.
+    blind = [
+        record["name"]
+        for record in content
+        if _is_test_job(record["name"]) and not _extract_failed_targets(_record_text(record))
+    ]
+    if blind or not (targets or precommit_failed):
+        detail = blind or [record["name"] for record in content]
+        body = [
+            "[Bot]: main2main fix: the failing check(s) below run tests, but no pytest target "
+            "could be parsed from their logs, so a fix could not be verified:",
+            "",
+        ]
+        body += [f"- {name}" for name in detail]
+        body += [
+            "",
+            "Nothing was pushed. The collected evidence is in the `fix-evidence` artifact; "
+            "re-invoke `/main2main --fix` once the logs are retrievable, or repair manually.",
+        ]
+        comment(pr, "\n".join(body))
+        _write_scan_evidence(
+            evidence,
+            _scan_document(
+                pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes, targets=targets
+            ),
+            records,
+            superseded,
+            cancelled,
+        )
+        print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
+        return 1
+
     digest = _build_digest(content, infra, notes, artifacts_root)
-    scan = {
-        "pr": pr,
-        "round": round_no,
-        "head_sha": head_sha,
-        "pr_branch": pull["head"]["ref"],
-        "digest": digest,
-        "targets": targets,
-        "precommit_failed": precommit_failed,
-        "vllm_versions": vllm_versions,
-        "infra_jobs": [record["name"] for record in infra],
-        "notes": notes,
-    }
-    (evidence / "scan.json").write_text(json.dumps(scan, indent=2), encoding="utf-8")
+    document = _scan_document(
+        pr,
+        round_no,
+        head_sha,
+        pull["head"]["ref"],
+        True,
+        infra,
+        unknown,
+        notes,
+        digest=digest,
+        targets=targets,
+        precommit_failed=precommit_failed,
+        vllm_versions=vllm_versions,
+    )
+    _write_scan_evidence(evidence, document, records, superseded, cancelled)
 
     body = f"[Bot]: main2main fix (round {round_no}): {len(content)} failing check(s) to repair"
     if targets:
@@ -419,6 +902,8 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         body += "; pre-commit"
     if infra:
         body += f"; {len(infra)} environmental failure(s) reported only"
+    if unknown:
+        body += f"; {len(unknown)} unreadable log(s) reported only"
     body += ".\n\nFixing on a verification branch — the PR head only moves after the targeted verification passes."
     comment(pr, body)
     print(json.dumps({"ok": True, "has_fixables": True, "head_sha": head_sha}))
@@ -426,9 +911,10 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
 
 
 def _artifact_names(artifacts_root: Path) -> list[str]:
+    """Names of the downloaded bundles (the directories one level below a run)."""
     if not artifacts_root.is_dir():
         return []
-    return sorted(p.name for p in artifacts_root.iterdir() if p.is_dir())
+    return sorted({path.name for path in artifacts_root.glob("run-*/*") if path.is_dir()})
 
 
 # --- Apply stage ---

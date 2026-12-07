@@ -49,6 +49,18 @@ E2E_LOG = (
     "1 failed, 2 passed\n"
     "FAILED tests/e2e/foo.py::test_bar - assert False\n"
 )
+# The real selected-tests log: `run_selected_tests.sh` runs
+# `pytest -sv --color=yes`, so every marker is wrapped in ANSI SGR sequences.
+ANSI_FAILED_LOG = (
+    "From https://github.com/vllm-project/vllm\n"
+    " * commit 978ffa43bafcb845155318edb792259d56d09106 -> FETCH_HEAD\n"
+    "\x1b[36m\x1b[1m==================== short test summary info ====================\x1b[0m\n"
+    "\x1b[31mFAILED\x1b[0m tests/ut/models/test_hybrid_block_size_contract.py::"
+    "\x1b[1mtest_qwen38_27b_mamba_state_page_size[1-3207168]\x1b[0m - "
+    "AttributeError: 'types.SimpleNamespace' object has no attribute 'use_replayssm'\n"
+    "\x1b[31m==== \x1b[31m\x1b[1m1 failed\x1b[0m, \x1b[32m28178 passed\x1b[0m"
+    "\x1b[31m in 593.02s\x1b[0m\x1b[31m ====\x1b[0m\n"
+)
 
 
 # --- Pure helpers ---
@@ -76,6 +88,14 @@ def test_extract_failed_targets_reads_both_channels_and_dedups():
         "tests/e2e/foo.py::test_bar",
         "tests/ut/test_baz.py",
         "tests/ut/test_qux.py::test_n",
+    ]
+
+
+def test_extract_failed_targets_survives_the_colored_ci_log():
+    # PR 24841: pytest runs with --color=yes, so `^FAILED` never matched and
+    # the round produced zero targets -> verify skipped -> unverified push.
+    assert fix._extract_failed_targets(ANSI_FAILED_LOG) == [
+        "tests/ut/models/test_hybrid_block_size_contract.py::test_qwen38_27b_mamba_state_page_size[1-3207168]"
     ]
 
 
@@ -109,21 +129,61 @@ def test_failed_from_run_filters_to_the_chain_jobs(monkeypatch):
         if args[0].endswith("/actions/runs/42"):
             return {"head_sha": "mainsha"}
         assert args[0].endswith("mainsha/check-runs?per_page=100")
-        return {
-            "check_runs": [
-                check("someone-elses-job", "failure", "41", "9"),
-                check("main2main fix: write-back", "failure", "42", "10"),
-                check("main2main fix: write-back", None, "42", "11", status="in_progress"),
-                check("run", "failure", "42", "12"),
-                check("910b-2 card-(part 1-1)", "failure", "42", "22"),
-                check("cpu (part 1-1)", "success", "42", "23"),
-            ]
-        }
+        # `_check_runs` paginates: gh returns one JSON document per page.
+        assert args[1:] == ["--paginate", "--slurp"]
+        return [
+            {
+                "check_runs": [
+                    check("someone-elses-job", "failure", "41", "9"),
+                    check("main2main fix: write-back", "failure", "42", "10"),
+                    check("main2main fix: write-back", None, "42", "11", status="in_progress"),
+                    check("run", "failure", "42", "12"),
+                    check("910b-2 card-(part 1-1)", "failure", "42", "22"),
+                    check("cpu (part 1-1)", "success", "42", "23"),
+                ]
+            }
+        ]
 
     monkeypatch.setattr(fix, "gh_json", fake_gh)
     assert fix._failed_from_run("vllm-project/vllm-ascend", "42") == [
         {"name": "910b-2 card-(part 1-1)", "run_id": "42", "job_id": "22", "conclusion": "failure"}
     ]
+
+
+def _run_ids(checks):
+    return [fix._parse_details_url(check["details_url"])[0] for check in checks]
+
+
+def test_split_failures_collapses_a_superseded_failure():
+    # A newer run of the same check supersedes the failure: nothing to fix.
+    checks = [
+        check("cpu-ut (vllm@new)", "failure", "10", "100"),
+        check("cpu-ut (vllm@new)", "success", "20", "200"),
+    ]
+    failed, superseded, cancelled = fix._split_failures(checks)
+    assert failed == []
+    assert _run_ids(superseded) == ["10"]
+    assert cancelled == []
+
+
+def test_split_failures_keeps_the_failure_a_cancelled_attempt_replaced():
+    # PR 24841 shape: the automatic run failed, the /run dispatch was
+    # cancelled mid-flight.  The cancelled attempt must not hide the failure.
+    checks = [
+        check("cpu-ut (vllm@new)", "failure", "10", "100"),
+        check("cpu-ut (vllm@new)", "cancelled", "20", "200"),
+    ]
+    failed, superseded, cancelled = fix._split_failures(checks)
+    assert [c["run_id"] for c in failed] == ["10"]
+    assert _run_ids(superseded) == ["20"]
+    assert cancelled == []
+
+
+def test_split_failures_reports_a_cancelled_only_check():
+    checks = [check("e2e", "cancelled", "30", "300")]
+    failed, superseded, cancelled = fix._split_failures(checks)
+    assert failed == [] and superseded == []
+    assert _run_ids(cancelled) == ["30"]
 
 
 # --- Routing guard ---
@@ -193,35 +253,280 @@ def test_scan_waits_and_reports_when_ci_is_still_running(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {"ok": True, "has_fixables": False, "head_sha": "abc"}
 
 
-def test_scan_redirects_rebase_signatures(monkeypatch, capsys):
+def test_scan_redirects_rebase_signatures(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix, "_await_checks", lambda repo, sha, minutes: [check("prepare-csrc-cache", "failure", "1", "5")]
     )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(monitor, "classify_log", lambda text: "rebase")
-    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: "CONFLICT (content): merge conflict")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("CONFLICT (content): merge conflict", ""))
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "--rebase" in comments[0]
     assert json.loads(capsys.readouterr().out)["has_fixables"] is False
 
 
-def test_scan_reports_infra_only_failures(monkeypatch, capsys):
+def test_scan_reports_infra_only_failures(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("runner-reset", "failure", "1", "6")])
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(monitor, "classify_log", lambda text: "infra")
-    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: "lost contact with the runner")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("lost contact with the runner", ""))
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "environmental" in comments[0]
     assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+    # The negative path leaves evidence behind now.
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is False
+    assert scan["jobs"][0]["classification"] == "infra"
+    assert (tmp_path / "summary.md").is_file()
 
 
-def test_scan_declares_green_ci(monkeypatch, capsys):
+def test_scan_reports_an_unreadable_log_as_unknown(monkeypatch, tmp_path, capsys):
+    # PR 24841: the job-log download failed silently, `classify_log("")`
+    # said "infra", and the round told the user everything was environmental.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [check("cpu-ut (vllm@978ffa4)", "failure", "47834326521", "146708240393")],
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("", "attempt 1: exit 1: proxy refused"))
+
+    # An unreadable log is a hard failure of the scan, not a no-op.
+    assert fix.scan_stage(7, 1, "", 10) == 1
+    assert comments and "could not be read" in comments[0]
+    assert "NOT an environment verdict" in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["jobs"][0]["classification"] == "unknown"
+    assert scan["jobs"][0]["bytes"] == 0
+    assert "proxy refused" in scan["jobs"][0]["fetch_error"]
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+
+
+def test_scan_upgrades_an_unreadable_log_from_the_artifact(monkeypatch, tmp_path, capsys):
+    # The end-to-end PR 24841 shape: empty job log, a colored pytest bundle
+    # that carries the failure.  The bundle wins, and it is fetched because
+    # artifacts come before the verdict.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [
+            check(
+                "cpu-ut (vllm@978ffa43bafcb845155318edb792259d56d09106) / cpu-ut card-(part 1-1)",
+                "failure",
+                "47834326521",
+                "146708240393",
+            )
+        ],
+    )
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("", "proxy refused the redirect"))
+    monkeypatch.setattr(
+        fix,
+        "_list_artifacts",
+        lambda repo, run_id: [
+            {
+                "name": "selected-test-logs-vllm-978ffa43bafcb845155318edb792259d56d09106-cpu-0card-1-1",
+                "id": 7,
+                "size_in_bytes": 7504861,
+            }
+        ]
+        if run_id == "47834326521"
+        else [],
+    )
+
+    def fake_artifact(repo, artifact_id, dest_dir):
+        inner = dest_dir / "selected-tests-cpu-0card"
+        inner.mkdir(parents=True)
+        (inner / "1-cpu-ut.log").write_text(ANSI_FAILED_LOG, encoding="utf-8")
+
+    monkeypatch.setattr(fix, "_download_artifact", fake_artifact)
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is True
+    assert scan["targets"] == [
+        "tests/ut/models/test_hybrid_block_size_contract.py::test_qwen38_27b_mamba_state_page_size[1-3207168]"
+    ]
+    assert scan["vllm_versions"] == ["978ffa43bafcb845155318edb792259d56d09106"]
+    assert scan["jobs"][0]["classification"] == "content"
+    assert scan["jobs"][0]["source"] == "artifact"
+    assert "job log unavailable: proxy refused the redirect" in scan["digest"]
+    assert "run log (pytest): evidence/artifacts/run-47834326521/" in scan["digest"]
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+
+
+def test_scan_keeps_artifact_bundles_of_different_runs_apart(monkeypatch, tmp_path):
+    # The artifact name repeats across runs; a flat directory silently
+    # overwrote one run's logs with another's.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: None)
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [
+            check("cpu-ut (vllm@aaa)", "failure", "10", "100"),
+            check("cpu-ut (vllm@bbb)", "failure", "20", "200"),
+        ],
+    )
+    logs = {"100": "FAILED tests/ut/one.py\n", "200": "FAILED tests/ut/two.py\n"}
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: (logs[job_id], ""))
+    monkeypatch.setattr(
+        fix,
+        "_list_artifacts",
+        lambda repo, run_id: [
+            {"name": "selected-test-logs-vllm-x-cpu-0card-1-1", "id": int(run_id), "size_in_bytes": 8}
+        ],
+    )
+
+    def fake_artifact(repo, artifact_id, dest_dir):
+        dest_dir.mkdir(parents=True)
+        (dest_dir / "1-cpu-ut.log").write_text(f"run {artifact_id}\n", encoding="utf-8")
+
+    monkeypatch.setattr(fix, "_download_artifact", fake_artifact)
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    bundle = "selected-test-logs-vllm-x-cpu-0card-1-1"
+    assert (tmp_path / "artifacts" / "run-10" / bundle / "1-cpu-ut.log").read_text(encoding="utf-8") == "run 10\n"
+    assert (tmp_path / "artifacts" / "run-20" / bundle / "1-cpu-ut.log").read_text(encoding="utf-8") == "run 20\n"
+
+
+def test_record_artifact_dirs_prefers_the_matching_version_and_partition(tmp_path):
+    root = tmp_path / "artifacts" / "run-7"
+    for name in (
+        "selected-test-logs-vllm-main-cpu-0card-1-1",
+        "selected-test-logs-vllm-v0.34.0-cpu-0card-1-1",
+        "selected-test-logs-vllm-main-cpu-0card-2-2",
+    ):
+        (root / name).mkdir(parents=True)
+    record = {"run_id": "7", "name": "cpu-ut (vllm@v0.34.0) / cpu-ut card-(part 1-1)"}
+    dirs = fix._record_artifact_dirs(record, tmp_path / "artifacts")
+    assert [path.name for path in dirs] == ["selected-test-logs-vllm-v0.34.0-cpu-0card-1-1"]
+
+
+def test_artifact_text_keeps_the_tail_of_an_oversized_batch_log(monkeypatch, tmp_path):
+    # The pytest summary naming the failed tests is at the END of a 7.5 MB
+    # batch log; head-only truncation would drop it.
+    monkeypatch.setattr(fix, "_ARTIFACT_TEXT_LIMIT", 100)
+    bundle = tmp_path / "run-1" / "bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "1-cpu-ut.log").write_text("A" * 200 + "FAILED tests/ut/end.py\n", encoding="utf-8")
+    text = fix._artifact_text([bundle])
+    assert "FAILED tests/ut/end.py" in text
+    assert len(text) < 300
+
+
+def test_scan_refuses_a_test_failure_with_no_parsable_target(monkeypatch, tmp_path, capsys):
+    # Without a target `has_targets` is false, the verify job is skipped and
+    # write-back treats "skipped" as green: an unverified push.  Refuse.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [check("cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)", "failure", "10", "100")],
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(
+        fix,
+        "_download_job_log",
+        lambda repo, job_id, dest: ("something failed\nProcess completed with exit code 1", ""),
+    )
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
+
+    assert fix.scan_stage(7, 1, "", 10) == 1
+    assert comments and "no pytest target could be parsed" in comments[0]
+    assert "Nothing was pushed" in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is False
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+
+
+def test_scan_does_not_call_a_cancelled_only_head_green(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix, "_await_checks", lambda repo, sha, minutes: [check("e2e", "cancelled", "30", "300")]
+    )
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "not a green verdict" in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is False
+    assert scan["cancelled"] == ["e2e"]
+
+
+def test_scan_reports_a_superseded_failure_without_calling_it_green(monkeypatch, tmp_path):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [check("e2e", "failure", "10", "100"), check("e2e", "success", "20", "200")],
+    )
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "replaced by a newer run" in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["superseded"][0]["conclusion"] == "failure"
+
+
+def test_scan_allows_a_precommit_only_fix_without_targets(monkeypatch, tmp_path, capsys):
+    # The lint path has no pytest target by design: the local ruff +
+    # pre-commit gate is its verification, so it must not be refused.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: None)
+    monkeypatch.setattr(
+        fix, "_await_checks", lambda repo, sha, minutes: [check("E2E / pre-commit", "failure", "11", "21")]
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(
+        fix, "_download_job_log", lambda repo, job_id, dest: ("tests/ut/x.py:8: error: bad type  [arg-type]\n", "")
+    )
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is True
+    assert scan["targets"] == []
+    assert scan["precommit_failed"] is True
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+
+
+def test_is_test_job_ignores_the_lint_and_review_legs():
+    assert fix._is_test_job("E2E / cpu-ut (vllm@abc)") is True
+    assert fix._is_test_job("E2E / cpu-ut / cpu-ut card-(part 1-1)") is True
+    assert fix._is_test_job("E2E / run-selected-tests (vllm@abc)") is True
+    assert fix._is_test_job("E2E / pre-commit") is False
+    assert fix._is_test_job("E2E / review") is False
+
+
+def test_scan_declares_green_ci(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
@@ -229,6 +534,8 @@ def test_scan_declares_green_ci(monkeypatch, capsys):
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "green" in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is False and scan["jobs"] == []
 
 
 def test_scan_collects_targets_versions_and_per_target_logs(monkeypatch, tmp_path, capsys):
@@ -252,7 +559,7 @@ def test_scan_collects_targets_versions_and_per_target_logs(monkeypatch, tmp_pat
         ],
     )
     monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
-    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: logs.get(job_id, ""))
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: (logs.get(job_id, ""), ""))
 
     def fake_artifact(repo, artifact_id, dest_dir):
         inner = dest_dir / "selected-tests-910b4-2card"
@@ -294,7 +601,7 @@ def test_scan_records_no_version_when_no_channel_names_one(monkeypatch, tmp_path
         lambda repo, run_id: [{"name": "cpu (part 1-1)", "run_id": "99", "job_id": "31", "conclusion": "failure"}],
     )
     monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
-    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: "FAILED tests/ut/no_version.py\n")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("FAILED tests/ut/no_version.py\n", ""))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
 
     assert fix.scan_stage(7, 2, "99", 0) == 0

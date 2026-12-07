@@ -23,6 +23,10 @@ package closes that gap and is driven by three vllm-ascend workflows:
     ``fix-apply`` runs the agent and publishes a verification branch, and
     ``fix-writeback`` moves the branch onto the PR only after the targeted
     verification passed (retrying once with fresh evidence otherwise).
+    ``fix-scan`` exits non-zero when it cannot read the evidence it needs
+    (an unreadable job log and no usable artifact) or when a test failure
+    yields no routable target — a no-op there would silently skip
+    verification instead of reporting the problem.
 
 Both ``rebase`` and ``resolve-review`` republish the fixed branch to the fork's
 ``main2main_baseline`` when its vLLM level is at least the baseline's, so the

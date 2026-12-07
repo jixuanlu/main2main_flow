@@ -59,6 +59,15 @@ def _ok(name):
     return _check(name, conclusion="success")
 
 
+def _run_check(name, conclusion, run_id):
+    """One check-run attributed to a specific workflow run (newest wins)."""
+    check = _check(name, conclusion)
+    check["details_url"] = (
+        f"https://github.com/{REPO}/actions/runs/{run_id}/job/{run_id}9"
+    )
+    return check
+
+
 class _Harness:
     """Scripted gh/git layer for one watch_and_fix run.
 
@@ -196,6 +205,25 @@ def test_classify_log_signatures():
                             " signal") == "infra"
 
 
+def test_classify_log_never_calls_an_unreadable_log_infra():
+    # PR 24841: an empty capture was classified "infra" and the PR was told
+    # every failure looked environmental.  Unreadable is its own verdict.
+    assert mon.classify_log("") == "unknown"
+    assert mon.classify_log("   \n\t\n") == "unknown"
+    assert mon.classify_log(None) == "unknown"
+
+
+def test_classify_log_strips_ansi_color():
+    # run_selected_tests.sh runs `pytest -sv --color=yes`.
+    colored = (
+        "\x1b[31mFAILED\x1b[0m tests/ut/models/test_x.py::"
+        "\x1b[1mtest_page_size[1-3207168]\x1b[0m - AttributeError\n"
+    )
+    assert mon.classify_log(colored) == "content"
+    assert mon.extract_failure_files(colored) == [
+        "tests/ut/models/test_x.py"]
+
+
 def test_extract_failure_files_and_triage():
     text = ('File "/home/runner/work/x/vllm_ascend/worker/block_table.py"'
             ", line 9\nvllm_ascend/patch/foo.py:12: error\n")
@@ -247,6 +275,41 @@ def test_green_round0_no_actions(monkeypatch, tmp_path):
     assert result["status"] == "green"
     assert result["actions"] == []
     assert h.adapter_payloads == []
+
+
+def test_superseded_failure_with_a_newer_success_is_green(monkeypatch, tmp_path):
+    # One head sha collects a check-run per workflow run.  The older failing
+    # attempt must not be re-fixed once a newer attempt of the same check
+    # succeeded (PR 24841's 6 cancelled entries).
+    leg = "E2E / cpu-ut (vllm@abc)"
+    checks = [_run_check(leg, "failure", "111"), _run_check(leg, "success", "222")]
+    h = _Harness([_pr()], {H1: [checks]})
+    h.install(monkeypatch, tmp_path)
+    assert _watch(tmp_path)["status"] == "green"
+    assert h.adapter_payloads == []
+    assert h.gh_calls == []
+
+
+def test_cancelled_attempt_does_not_hide_the_failure_it_replaced(monkeypatch, tmp_path):
+    # The newest attempt was cancelled mid-flight; the older real failure
+    # still speaks, and its unreadable log is not called environmental.
+    leg = "E2E / cpu-ut (vllm@abc)"
+    checks = [_run_check(leg, "failure", "111"), _run_check(leg, "cancelled", "222")]
+    h = _Harness([_pr()], {H1: [checks]}, logs={leg: ""})
+    h.install(monkeypatch, tmp_path)
+    result = _watch(tmp_path, reruns=1)
+    assert result["actions"] == ["round-0:rerun(log-unavailable)"]
+    # The rerun targets the real failing attempt, not the cancelled one.
+    assert h.gh_calls[0] == ["run", "rerun", "111", "--failed"]
+
+
+def test_unreadable_log_rerun_is_labelled(monkeypatch, tmp_path):
+    leg = "E2E / cpu-ut (vllm@abc)"
+    h = _Harness([_pr()], {H1: [[_check(leg)]]}, logs={leg: ""})
+    h.install(monkeypatch, tmp_path)
+    result = _watch(tmp_path, reruns=1)
+    assert result["status"] == "exhausted"
+    assert result["actions"] == ["round-0:rerun(log-unavailable)"]
 
 
 def test_pr_closed_exit(monkeypatch, tmp_path):
