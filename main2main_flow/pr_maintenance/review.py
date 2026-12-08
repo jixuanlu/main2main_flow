@@ -135,6 +135,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         expected = prepare_workspace(workspace, pull)
     except Exception as exc:  # noqa: BLE001 - a broken checkout is reported, not retried blindly
         comment(pr, f"[Bot]: could not prepare the PR workspace.\n\n```\n{exc}\n```")
+        print(f"[main2main-pr] prepare workspace failed: {exc}", file=sys.stderr)
         return 1
     open_findings = ai_findings(pr, findings)
     threads = human_threads(pr)
@@ -150,6 +151,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         result = run_agent(prompt, workspace, os.environ.get("MAIN2MAIN_MODEL", DEFAULT_MODEL))
     except subprocess.TimeoutExpired:
         comment(pr, "[Bot]: review-resolution agent timed out; no changes were pushed.")
+        print("[main2main-pr] review agent timed out", file=sys.stderr)
         return 1
     except OSError as exc:
         # A missing opencode binary (or any launch failure) must reach the PR
@@ -161,6 +163,10 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "no output").strip()[-2000:]
         comment(pr, f"[Bot]: review-resolution agent failed (exit {result.returncode}).\n\n```\n{detail}\n```")
+        print(
+            f"[main2main-pr] review agent failed (exit {result.returncode}): {detail[-500:]}",
+            file=sys.stderr,
+        )
         return 1
 
     # Revert forbidden CI edits but keep the agent's code changes.
@@ -172,6 +178,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
             f"({', '.join(blocked)}). Those edits were discarded and nothing was pushed; "
             "CI changes need a human pull request.",
         )
+        print(f"[main2main-pr] agent edited CI configuration: {', '.join(blocked)}", file=sys.stderr)
         return 1
 
     # The agent's edits go through the same lint gate the fix command uses;
@@ -183,6 +190,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
             "[Bot]: the review-resolution agent's changes still fail ruff after the "
             f"auto-fix; nothing was pushed.\n\n```\n{lint_note}\n```",
         )
+        print(f"[main2main-pr] ruff still fails: {lint_note.strip()[-500:]}", file=sys.stderr)
         return 1
 
     paths = changed_paths(workspace)
@@ -201,11 +209,13 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         new_sha = commit_changes(workspace, "chore: address main2main review feedback")
     except RuntimeError as exc:
         comment(pr, f"[Bot]: the review fixes could not be committed.\n\n```\n{exc}\n```")
+        print(f"[main2main-pr] review fixes could not be committed: {exc}", file=sys.stderr)
         return 1
     try:
         push_with_lease(workspace, pull["head"]["ref"], expected)
     except RuntimeError as exc:
         comment(pr, f"[Bot]: review fixes were committed but the push was rejected.\n\n```\n{exc}\n```")
+        print(f"[main2main-pr] push rejected: {exc}", file=sys.stderr)
         return 1
 
     # The fix survives the daily rebuild only through the baseline ref.

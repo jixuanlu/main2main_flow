@@ -890,6 +890,75 @@ def test_apply_stops_when_the_agent_changes_nothing(monkeypatch, tmp_path):
     assert (evidence / "no-changes.md").exists()
 
 
+STUB_SELECT_TESTS = '''
+import json, os, sys
+targets = [line.strip() for line in open(sys.argv[-1], encoding="utf-8") if line.strip()]
+outputs = {
+    "test_groups": json.dumps([{
+        "num_npus": 1, "npu_type": "cpu", "runner": "linux-amd64-cpu-2",
+        "tests": " ".join(targets), "partition_name": "cpu-0", "partition": "1-1",
+    }]),
+    "has_tests": "true",
+    "csrc_cache_target_ids": "[]",
+    "matched_modules": "",
+}
+# The real script's contract: $GITHUB_OUTPUT when set, stdout otherwise.
+step_output = os.environ.get("GITHUB_OUTPUT")
+if step_output:
+    with open(step_output, "a") as handle:
+        for key, value in outputs.items():
+            handle.write(f"{key}={value}\\n")
+else:
+    for key, value in outputs.items():
+        print(f"{key}={value}")
+print("Selective Test Scope Summary", file=sys.stderr)
+'''
+
+
+def _stub_workspace(tmp_path, script_body=STUB_SELECT_TESTS):
+    workspace = tmp_path / "ws"
+    script = workspace / fix.SELECT_TESTS
+    script.parent.mkdir(parents=True)
+    script.write_text(script_body, encoding="utf-8")
+    (workspace / "tests" / "ut").mkdir(parents=True)
+    (workspace / "tests" / "ut" / "test_a.py").write_text("def test_a():\n    pass\n")
+    return workspace
+
+
+def test_route_targets_reads_output_inside_a_workflow_step(monkeypatch, tmp_path):
+    """select_tests.py writes to $GITHUB_OUTPUT in a step; we must still parse it.
+
+    The fix chain runs inside ``actions`` steps, so the child inherited
+    ``GITHUB_OUTPUT`` and the real script wrote ``test_groups`` there instead of
+    stdout — the round then died with "printed no test_groups output" after the
+    agent had already fixed the tree (PR 24841 round 1).
+    """
+    workspace = _stub_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    step_output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(step_output))
+
+    groups = fix._route_targets(workspace, ["tests/ut/test_a.py"])
+
+    assert groups and groups[0]["tests"] == "tests/ut/test_a.py"
+    # A helper script must never append to the workflow's own output file.
+    assert not step_output.exists()
+
+
+def test_route_targets_reports_what_the_script_printed(monkeypatch, tmp_path):
+    stub = "import sys\nprint('Selective Test Scope Summary', file=sys.stderr)\n"
+    workspace = _stub_workspace(tmp_path, script_body=stub)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        fix._route_targets(workspace, ["tests/ut/test_a.py"])
+
+    message = str(excinfo.value)
+    assert "no test_groups output" in message
+    assert "Selective Test Scope Summary" in message
+
+
 def test_sync_fork_main_leases_the_tip_it_read(monkeypatch, tmp_path):
     pushes = []
     monkeypatch.setattr(fix, "fetch_upstream", lambda ws: "a" * 40)

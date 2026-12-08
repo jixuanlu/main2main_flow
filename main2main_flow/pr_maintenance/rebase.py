@@ -89,6 +89,11 @@ def rebase(pr: int, workspace: Path, force: bool) -> int:
             f"- detail: {outcome.get('detail', 'unknown error')}\n\n"
             "The branch was left untouched; a human needs to resolve the conflict.",
         )
+        print(
+            f"[main2main-pr] rebase not completed ({outcome.get('mode', 'error')}): "
+            f"{outcome.get('detail', 'unknown error')}",
+            file=sys.stderr,
+        )
         return 1
 
     # The rebase rounds may resolve conflicts with AI help; nothing it wrote
@@ -101,6 +106,7 @@ def rebase(pr: int, workspace: Path, force: bool) -> int:
             "[Bot]: main2main rebase produced a tree, but ruff still fails after the "
             f"auto-fix; nothing was pushed.\n\n```\n{lint_note}\n```",
         )
+        print(f"[main2main-pr] ruff still fails: {lint_note.strip()[-500:]}", file=sys.stderr)
         return 1
     if changed_paths(workspace):
         outcome["head"] = commit_changes(workspace, "style: apply ruff auto-fixes after rebase")
@@ -110,6 +116,7 @@ def rebase(pr: int, workspace: Path, force: bool) -> int:
         push_with_lease(workspace, head_ref, expected)
     except RuntimeError as exc:
         comment(pr, f"[Bot]: main2main rebase produced a tree but the push was rejected.\n\n```\n{exc}\n```")
+        print(f"[main2main-pr] push rejected: {exc}", file=sys.stderr)
         return 1
 
     new_sha = outcome["head"]

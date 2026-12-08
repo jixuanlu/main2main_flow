@@ -1065,6 +1065,14 @@ def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
     ``select_tests.py`` maps each target to the runner group CI itself uses
     (UT -> CPU pool, E2E -> the hardware it belongs to), so the hardware
     allocation stays with the repo's configuration instead of living here.
+
+    The script writes ``key=value`` lines to ``$GITHUB_OUTPUT`` when that
+    variable is set and to stdout otherwise — and the fix chain runs inside an
+    Actions step, so the inherited environment would send ``test_groups`` to
+    the workflow's output file and leave our parser with nothing (PR 24841
+    round 1: "select_tests.py printed no test_groups output" after the agent
+    had already fixed the tree).  The copy of the environment handed to the
+    child therefore drops ``GITHUB_OUTPUT``.
     """
     if not targets:
         return []
@@ -1077,12 +1085,14 @@ def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
     list_file = FIX_DIR / "failed-targets.txt"
     list_file.parent.mkdir(parents=True, exist_ok=True)
     list_file.write_text("\n".join(targets) + "\n", encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"}
     result = subprocess.run(
         [sys.executable, SELECT_TESTS, "--test-list-file", str(list_file)],
         cwd=str(workspace),
         capture_output=True,
         text=True,
         timeout=600,
+        env=env,
     )
     if result.returncode:
         raise RuntimeError(f"select_tests.py failed: {(result.stderr or result.stdout).strip()[-1000:]}")
@@ -1091,7 +1101,8 @@ def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
             groups = json.loads(line.partition("=")[2])
             _assert_targets_routed(workspace, targets, groups)
             return groups
-    raise RuntimeError("select_tests.py printed no test_groups output")
+    detail = f"{result.stdout}\n{result.stderr}".strip()[-1500:] or "no output at all"
+    raise RuntimeError(f"select_tests.py printed no test_groups output:\n{detail}")
 
 
 def _precommit_argv() -> list[str]:
@@ -1224,6 +1235,19 @@ def _no_changes_report(workspace: Path, entry_sha: str, result, evidence_root: P
     return "The worktree is unchanged. Diagnostics:\n\n```\n" + compact[:_NO_CHANGES_COMMENT] + "\n```"
 
 
+def _fail(pr: int, body: str, reason: str) -> int:
+    """Comment the stage failure, echo it to the job log, and exit non-zero.
+
+    The workflow captures the stage's stdout (``RESULT=$(python3 -m ...)``), so
+    a failure reported only through the PR comment leaves the job log ending in
+    silence — PR 24841 round 1 died right after "fetch ... ok" and the cause
+    had to be inferred.  Every comment-and-stop branch goes through here.
+    """
+    comment(pr, body)
+    print(f"[main2main-pr] {reason}", file=sys.stderr)
+    return 1
+
+
 def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | None = None) -> int:
     """Fix the failures, verify the cheap gates, publish the verify branch."""
     evidence_root = evidence_root or EVIDENCE_DIR
@@ -1236,25 +1260,32 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
     try:
         scan = json.loads((evidence_root / "scan.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        comment(pr, f"[Bot]: main2main fix found no scan evidence.\n\n```\n{exc}\n```")
-        return 1
+        return _fail(
+            pr,
+            f"[Bot]: main2main fix found no scan evidence.\n\n```\n{exc}\n```",
+            f"no scan evidence at {evidence_root / 'scan.json'}: {exc}",
+        )
 
     if round_no <= 1:
         try:
             prepare_workspace(workspace, pull)
         except Exception as exc:  # noqa: BLE001 - a broken checkout is reported, not retried blindly
-            comment(pr, f"[Bot]: main2main fix could not prepare the PR workspace.\n\n```\n{exc}\n```")
-            return 1
+            return _fail(
+                pr,
+                f"[Bot]: main2main fix could not prepare the PR workspace.\n\n```\n{exc}\n```",
+                f"prepare workspace failed: {exc}",
+            )
     else:
         previous = VERIFY_BRANCH_TEMPLATE.format(pr=pr, round=round_no - 1)
         try:
             prepare_workspace(workspace, pull, ref=previous)
         except Exception as exc:  # noqa: BLE001 - a broken checkout is reported, not retried blindly
-            comment(
+            return _fail(
                 pr,
-                f"[Bot]: main2main fix round {round_no} could not continue from `{previous}`.\n\n```\n{exc}\n```",
+                f"[Bot]: main2main fix round {round_no} could not continue from `{previous}`.\n\n"
+                f"```\n{exc}\n```",
+                f"prepare workspace on {previous} failed: {exc}",
             )
-            return 1
 
     # The evidence rides inside the workspace so the agent can read it; it
     # is removed again before anything is committed.
@@ -1274,37 +1305,46 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
     try:
         result = run_agent(prompt, workspace, model)
     except subprocess.TimeoutExpired:
-        comment(pr, "[Bot]: main2main fix agent timed out; no changes were pushed.")
-        return 1
+        return _fail(
+            pr,
+            "[Bot]: main2main fix agent timed out; no changes were pushed.",
+            "fix agent timed out",
+        )
     except OSError as exc:
-        comment(pr, f"[Bot]: main2main fix agent could not be launched.\n\n```\n{exc}\n```")
-        return 1
+        return _fail(
+            pr,
+            f"[Bot]: main2main fix agent could not be launched.\n\n```\n{exc}\n```",
+            f"fix agent could not be launched: {exc}",
+        )
     write_trace(result.stdout, evidence_root / f"agent-trace-r{round_no}.jsonl")
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "no output").strip()[-2000:]
-        comment(pr, f"[Bot]: main2main fix agent failed (exit {result.returncode}).\n\n```\n{detail}\n```")
-        return 1
+        return _fail(
+            pr,
+            f"[Bot]: main2main fix agent failed (exit {result.returncode}).\n\n```\n{detail}\n```",
+            f"fix agent failed (exit {result.returncode}): {detail[-500:]}",
+        )
     recovered = _recover_agent_commit(workspace, entry_sha)
     if recovered:
         print(f"[main2main-pr] {recovered}", file=sys.stderr)
 
     blocked = drop_ci_changes(workspace, ci_snapshot)
     if blocked:
-        comment(
+        return _fail(
             pr,
             "[Bot]: the main2main fix agent edited CI configuration "
             f"({', '.join(blocked)}). Those edits were discarded and nothing was pushed; "
             "CI changes need a human pull request.",
+            f"agent edited CI configuration: {', '.join(blocked)}",
         )
-        return 1
 
     ok, note = lint_gate(workspace)
     if not ok:
-        comment(
+        return _fail(
             pr,
             f"[Bot]: main2main fix: ruff still fails after the auto-fix; nothing was pushed.\n\n```\n{note}\n```",
+            f"ruff still fails: {note.strip()[-500:]}",
         )
-        return 1
 
     ok, gate_output = verify_precommit(workspace)
     if not ok:
@@ -1325,12 +1365,12 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         drop_ci_changes(workspace, ci_snapshot)
         ok, gate_output = verify_precommit(workspace)
         if not ok:
-            comment(
+            return _fail(
                 pr,
                 "[Bot]: main2main fix: the pre-commit gates still fail after the auto-fix and "
                 "one agent retry; nothing was pushed.\n\n```\n" + gate_output.strip()[-2000:] + "\n```",
+                f"pre-commit gates still fail: {gate_output.strip()[-500:]}",
             )
-            return 1
 
     shutil.rmtree(evidence_in_tree, ignore_errors=True)
     paths = changed_paths(workspace)
@@ -1340,8 +1380,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         if summary:
             body += f"\n\n{summary}"
         body += "\n\n" + _no_changes_report(workspace, entry_sha, result, evidence_root)
-        comment(pr, body)
-        return 1
+        return _fail(pr, body, "the agent left no tree change; see no-changes.md")
 
     new_sha = commit_changes(workspace, f"fix: repair main2main CI failures (round {round_no})")
     verify_branch = VERIFY_BRANCH_TEMPLATE.format(pr=pr, round=round_no)
@@ -1363,11 +1402,17 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
             timeout=PUSH_TIMEOUT,
         )
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-        comment(
+        return _fail(
             pr,
             f"[Bot]: main2main fix could not route or publish the verification branch.\n\n```\n{exc}\n```",
+            f"route/publish failed: {exc}",
         )
-        return 1
+
+    print(
+        f"[main2main-pr] apply: published {verify_branch} ({new_sha[:12]}) on fork main "
+        f"{base_sha[:12]}; {len(groups)} routed group(s) for {len(scan.get('targets', []))} target(s)",
+        file=sys.stderr,
+    )
 
     vllm_versions = list(scan.get("vllm_versions") or []) or [_read_pin(workspace)]
     print(
@@ -1409,8 +1454,7 @@ def _report_verify_failure(pr: int, round_no: int, run_id: str) -> int:
             "",
             "The retry budget is exhausted; the PR head was left untouched and needs manual attention.",
         ]
-        comment(pr, "\n".join(body))
-        return 1
+        return _fail(pr, "\n".join(body), f"verification failed and round {round_no} is the last one")
     body += ["", f"Starting round {round_no + 1} with the new evidence automatically."]
     comment(pr, "\n".join(body))
     gh_json(
@@ -1455,12 +1499,12 @@ def writeback_stage(
             raise RuntimeError(f"verification branch moved from {verify_sha[:12]} to {actual[:12]}")
         push_with_lease(workspace, pr_branch, head_sha)
     except Exception as exc:  # noqa: BLE001 - a rejected lease is reported, not retried blindly
-        comment(
+        return _fail(
             pr,
             "[Bot]: main2main fix could not write the verified branch back to the PR "
             f"(the PR head may have moved).\n\n```\n{exc}\n```",
+            f"write-back failed: {exc}",
         )
-        return 1
 
     baseline_updated, baseline_note = update_baseline_if_current(workspace)
     rearm_ci(pr)
