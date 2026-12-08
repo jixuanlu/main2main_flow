@@ -959,6 +959,167 @@ def test_route_targets_reports_what_the_script_printed(monkeypatch, tmp_path):
     assert "Selective Test Scope Summary" in message
 
 
+MULTI_BUCKET_SELECT_TESTS = '''
+import json, sys
+targets = [line.strip() for line in open(sys.argv[-1], encoding="utf-8") if line.strip()]
+a2 = [t for t in targets if t.startswith("tests/e2e/pull_request/one_card/")]
+a3 = [t for t in targets if t.startswith("tests/e2e/pull_request/two_card/")]
+groups = []
+for i, t in enumerate(a2):
+    groups.append({"num_npus": 1, "npu_type": "a2", "runner": "linux-aarch64-a2b1b3-1-hk-001",
+                   "tests": t, "partition_name": "a2-1", "partition": f"{i + 1}-{len(a2)}"})
+for i, t in enumerate(a3):
+    groups.append({"num_npus": 2, "npu_type": "a3", "runner": "linux-aarch64-a3-800i-2",
+                   "tests": t, "partition_name": "a3-2", "partition": f"{i + 1}-{len(a3)}"})
+print("test_groups=" + json.dumps(groups))
+'''
+
+
+def _multi_bucket_workspace(tmp_path):
+    workspace = _stub_workspace(tmp_path, script_body=MULTI_BUCKET_SELECT_TESTS)
+    for name, sub in (("t1", "one_card"), ("t2", "one_card"), ("t3", "one_card"), ("t4", "two_card")):
+        path = workspace / "tests/e2e/pull_request" / sub / f"test_{name}.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def test_x():\n    pass\n")
+    return workspace
+
+
+_TARGETS = [
+    "tests/e2e/pull_request/one_card/test_t1.py",
+    "tests/e2e/pull_request/one_card/test_t2.py",
+    "tests/e2e/pull_request/one_card/test_t3.py",
+    "tests/e2e/pull_request/two_card/test_t4.py",
+]
+
+
+def test_route_targets_collapses_buckets_into_one_group_per_card_family(monkeypatch, tmp_path):
+    """The bucket fan-out is full-PR-CI parallelism, not fix-round sizing.
+
+    PR 24841 run 48033319467: 15 failed targets became 7 a2-1 + 5 a3-2
+    load-balanced buckets, times two vLLM versions — 24 runner jobs for 15
+    test cases.  One group per card-type family runs the identical set, and
+    a family that arrives as a single group (the lone a3-2 here) keeps its
+    own runner instead of occupying a scarcer 4-card machine.
+    """
+    workspace = _multi_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_FIX_COLLAPSE_GROUPS", raising=False)
+
+    groups = fix._route_targets(workspace, _TARGETS)
+
+    assert [g["runner"] for g in groups] == [
+        "linux-aarch64-a2b1b3-1-hk-001",
+        "linux-aarch64-a3-800i-2",
+    ]
+    a2, a3 = groups
+    assert a2["tests"].split() == sorted(t for t in _TARGETS if "one_card" in t)
+    assert a3["tests"] == "tests/e2e/pull_request/two_card/test_t4.py"
+    assert all(g["partition"] == "1-1" for g in groups)
+    # The runner identity the matrix schedules on survives the merge.
+    assert (a2["num_npus"], a2["npu_type"]) == (1, "a2")
+    assert (a3["num_npus"], a3["npu_type"]) == (2, "a3")
+
+
+def test_route_targets_can_restore_the_bucket_fanout(monkeypatch, tmp_path):
+    workspace = _multi_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv("MAIN2MAIN_FIX_COLLAPSE_GROUPS", "0")
+
+    groups = fix._route_targets(workspace, _TARGETS)
+
+    assert len(groups) == 4
+    assert {g["partition"] for g in groups} == {"1-3", "2-3", "3-3", "1-1"}
+    assert all(g["tests"] in _TARGETS for g in groups)
+
+
+FAMILY_BUCKET_SELECT_TESTS = '''
+import json, sys
+targets = [line.strip() for line in open(sys.argv[-1], encoding="utf-8") if line.strip()]
+ROUTES = {
+    "tests/e2e/pull_request/two_card/": ("a3-2", 2, "a3", "linux-aarch64-a3-800i-2"),
+    "tests/e2e/pull_request/four_card/": ("a3-4", 4, "a3", "linux-aarch64-a3-800i-4"),
+    "tests/e2e/pull_request/310p_one/": ("310p-1", 1, "310p", "linux-aarch64-310p-1"),
+    "tests/e2e/pull_request/310p_four/": ("310p-4", 4, "310p", "linux-aarch64-310p-4"),
+}
+groups = []
+for t in targets:
+    for prefix, (name, npus, npu_type, runner) in ROUTES.items():
+        if t.startswith(prefix):
+            groups.append({"num_npus": npus, "npu_type": npu_type, "runner": runner,
+                           "tests": t, "partition_name": name, "partition": "1-1"})
+            break
+print("test_groups=" + json.dumps(groups))
+'''
+
+_FAMILY_TARGETS = [
+    "tests/e2e/pull_request/two_card/test_t5.py",
+    "tests/e2e/pull_request/four_card/test_t6.py",
+    "tests/e2e/pull_request/310p_one/test_t7.py",
+    "tests/e2e/pull_request/310p_four/test_t8.py",
+]
+
+
+def _family_bucket_workspace(tmp_path):
+    workspace = _stub_workspace(tmp_path, script_body=FAMILY_BUCKET_SELECT_TESTS)
+    for target in _FAMILY_TARGETS:
+        path = workspace / target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def test_x():\n    pass\n")
+    return workspace
+
+
+def test_route_targets_folds_a_family_onto_its_largest_runner(monkeypatch, tmp_path):
+    """a3-2 + a3-4 fold onto one a3-4 job, 310p-1 + 310p-4 onto one 310p-4.
+
+    The family key is the partition name minus its card count, so future
+    labels (a3-8, a5-2, a5-8, ...) fold the same way with no registration,
+    while distinct machine classes (a3-800i vs a3-800t) stay distinct
+    partitions and never cross-merge.  run_selected_tests.sh reads the card
+    count only for log/cache naming — each target drives its own world size
+    — and the labels of one family share image tag and csrc cache target.
+    """
+    workspace = _family_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_FIX_COLLAPSE_GROUPS", raising=False)
+
+    groups = fix._route_targets(workspace, _FAMILY_TARGETS)
+
+    # First-seen family order survives; each family is its largest runner.
+    assert [(g["runner"], g["num_npus"]) for g in groups] == [
+        ("linux-aarch64-a3-800i-4", 4),
+        ("linux-aarch64-310p-4", 4),
+    ]
+    a3, p310 = groups
+    assert a3["tests"].split() == [
+        "tests/e2e/pull_request/four_card/test_t6.py",
+        "tests/e2e/pull_request/two_card/test_t5.py",
+    ]
+    assert p310["tests"].split() == [
+        "tests/e2e/pull_request/310p_four/test_t8.py",
+        "tests/e2e/pull_request/310p_one/test_t7.py",
+    ]
+    assert all(g["partition"] == "1-1" for g in groups)
+
+
+def test_route_targets_keeps_a_lone_family_group_on_its_own_runner(monkeypatch, tmp_path):
+    """A single-group family must not occupy a scarcer larger machine."""
+    workspace = _family_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_FIX_COLLAPSE_GROUPS", raising=False)
+
+    targets = ["tests/e2e/pull_request/two_card/test_t5.py"]
+    groups = fix._route_targets(workspace, targets)
+
+    assert len(groups) == 1
+    assert groups[0]["runner"] == "linux-aarch64-a3-800i-2"
+    assert groups[0]["num_npus"] == 2
+    assert groups[0]["tests"] == targets[0]
+
+
 def test_sync_fork_main_leases_the_tip_it_read(monkeypatch, tmp_path):
     pushes = []
     monkeypatch.setattr(fix, "fetch_upstream", lambda ws: "a" * 40)

@@ -1058,6 +1058,86 @@ def _assert_targets_routed(workspace: Path, targets: list[str], groups: list[dic
             raise RuntimeError(f"failed target {target} was not routed onto any runner group")
 
 
+def _collapse_groups(groups: list[dict]) -> list[dict]:
+    """Merge every group of one card-type family into its largest runner.
+
+    ``select_tests.py`` splits every partition into ``partition: count``
+    load-balanced buckets — parallelism tuned for the full PR CI, where dozens
+    of one-card tests amortize seven a2 slots.  A fix round verifies only the
+    failed node ids, and the same fan-out turned its 15 targets into 24
+    runner jobs (PR 24841 run 48033319467: 7 a2-1 + 5 a3-2 buckets, times
+    the two vLLM versions the failures were seen on), each paying the full
+    checkout/install setup.
+
+    The collapse folds two levels at once, both automatic for future labels:
+
+    * the buckets of one partition fold into that partition's runner;
+    * the partitions of one card-type family fold onto the family's largest
+      runner: ``a3-2`` + ``a3-4`` become one ``a3-4`` job, ``310p-1/2/4``
+      become one ``310p-4`` job.  ``run_selected_tests.sh`` reads the card
+      count only for log/cache naming — each target drives its own world
+      size — and the labels of one family share their image tag and csrc
+      cache target, so a 2-card target on the 4-card runner sees an
+      identical environment.
+
+    The family key is the partition name without its trailing card count
+    (``a3-2`` -> ``a3``), so ``a3-8`` / ``a5-2`` / ``a5-8`` ... need no
+    registration here, while distinct machine classes (``a3-800i`` vs
+    ``a3-800t``) stay distinct partitions and never cross-merge.  A family
+    that arrives as a single group keeps its own runner: a lone ``a3-2``
+    set must not occupy a scarcer 4-card machine for no job-count gain.
+
+    ``MAIN2MAIN_FIX_COLLAPSE_GROUPS=0`` restores the fan-out for a round
+    whose failures are numerous enough to need the wall-clock parallelism.
+    """
+    if os.environ.get("MAIN2MAIN_FIX_COLLAPSE_GROUPS", "1") == "0":
+        return groups
+
+    def group_tests(group: dict) -> list[str]:
+        tests = group.get("tests", "")
+        return tests.split() if isinstance(tests, str) else [str(t) for t in tests]
+
+    def family_key(group: dict) -> str:
+        name = str(group.get("partition_name") or group.get("runner") or group.get("npu_type") or "?")
+        return re.sub(r"-\d+$", "", name)
+
+    def card_count(group: dict) -> int:
+        try:
+            return int(group.get("num_npus") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    families: dict[str, dict] = {}
+    order: list[str] = []
+    for group in groups:
+        key = family_key(group)
+        if key not in families:
+            first = dict(group)
+            first["partition"] = "1-1"
+            first["_tests"] = set(group_tests(group))
+            families[key] = first
+            order.append(key)
+            continue
+        current = families[key]
+        current["_tests"].update(group_tests(group))
+        if card_count(group) > card_count(current):
+            # The larger runner of the family takes over: its identity
+            # (runner label, image tag, csrc cache target) wins and the
+            # accumulated test set rides along.
+            larger = dict(group)
+            larger["partition"] = "1-1"
+            larger["_tests"] = current["_tests"]
+            families[key] = larger
+
+    result: list[dict] = []
+    for key in order:
+        merged = families[key]
+        tests = merged.pop("_tests")
+        merged["tests"] = " ".join(sorted(tests))
+        result.append(merged)
+    return result
+
+
 def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
     """Route the failed targets through the repo's own selection script.
 
@@ -1097,7 +1177,15 @@ def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
         raise RuntimeError(f"select_tests.py failed: {(result.stderr or result.stdout).strip()[-1000:]}")
     for line in result.stdout.splitlines():
         if line.startswith("test_groups="):
-            groups = json.loads(line.partition("=")[2])
+            raw = json.loads(line.partition("=")[2])
+            groups = _collapse_groups(raw)
+            if len(groups) < len(raw):
+                print(
+                    f"[main2main-pr] collapsed {len(raw)} runner group(s) into {len(groups)} "
+                    "(one per card-type family, onto its largest runner; "
+                    "MAIN2MAIN_FIX_COLLAPSE_GROUPS=0 restores the fan-out)",
+                    file=sys.stderr,
+                )
             _assert_targets_routed(workspace, targets, groups)
             return groups
     detail = f"{result.stdout}\n{result.stderr}".strip()[-1500:] or "no output at all"
