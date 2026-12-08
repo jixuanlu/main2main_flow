@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -177,14 +178,34 @@ def rearm_ci(pr: int) -> None:
     add_label(pr, CI_RUN_LABEL)
 
 
+def _with_run_link(body: str) -> str:
+    """Append the Actions run link a command reply does not already carry.
+
+    Every ``/main2main`` command executes inside a workflow run, and
+    Actions sets ``GITHUB_RUN_ID`` in every job by default, so no workflow
+    plumbing is needed.  The exact-run-id check keeps a body that already
+    names this run (write-back's "Verification run" line) from getting a
+    duplicate, while a body referencing a *different* run still gets this
+    run's link — that is the "reply without a link to this action" case.
+    Outside Actions (local CLI) the variable is unset and nothing changes.
+    """
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if not run_id or f"actions/runs/{run_id}" in body:
+        return body
+    return f"{body}\n\nAction run: https://github.com/{GITHUB_REPO}/actions/runs/{run_id}"
+
+
 def comment(pr: int, body: str) -> None:
     """Post a top-level comment on the PR."""
-    gh_json([f"repos/{GITHUB_REPO}/issues/{pr}/comments"], payload={"body": body})
+    gh_json([f"repos/{GITHUB_REPO}/issues/{pr}/comments"], payload={"body": _with_run_link(body)})
 
 
 def reply_to_comment(pr: int, comment_id: int, body: str) -> None:
     """Reply in a review comment thread."""
-    gh_json([f"repos/{GITHUB_REPO}/pulls/{pr}/comments/{comment_id}/replies"], payload={"body": body})
+    gh_json(
+        [f"repos/{GITHUB_REPO}/pulls/{pr}/comments/{comment_id}/replies"],
+        payload={"body": _with_run_link(body)},
+    )
 
 
 def resolve_thread(thread_id: str) -> None:

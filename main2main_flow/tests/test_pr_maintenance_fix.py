@@ -1120,6 +1120,126 @@ def test_route_targets_keeps_a_lone_family_group_on_its_own_runner(monkeypatch, 
     assert groups[0]["tests"] == targets[0]
 
 
+def test_version_targets_from_records_splits_by_version():
+    """Each failed target is attributed to the vLLM version it failed on.
+
+    A record whose version could not be resolved keeps the conservative
+    cross-version verification: its targets join every known version,
+    which is what the flat cross product ran.
+    """
+    records = [
+        {"name": "job (vllm@main)", "targets": ["t1", "t2", "t2"], "vllm_ref": "main"},
+        {"name": "job (vllm@v0.34.0)", "targets": ["t3"], "vllm_ref": "v0.34.0"},
+        {"name": "job without a version", "targets": ["t4"]},
+    ]
+
+    mapping = fix._version_targets_from_records(records, ["main", "v0.34.0"])
+
+    assert mapping == {"main": ["t1", "t2", "t4"], "v0.34.0": ["t3", "t4"]}
+
+
+def test_version_target_map_requires_full_coverage():
+    """A partial or absent map falls back to the cross-version verification."""
+    full = {"targets": ["t1", "t2"], "version_targets": {"a": ["t1"], "b": ["t2"]}}
+    assert fix._version_target_map(full) == {"a": ["t1"], "b": ["t2"]}
+
+    partial = {"targets": ["t1", "t2", "t3"], "version_targets": {"a": ["t1"]}}
+    assert fix._version_target_map(partial) is None
+
+    assert fix._version_target_map({"targets": ["t1"]}) is None
+    assert fix._version_target_map({"targets": ["t1"], "version_targets": {}}) is None
+
+
+def _scoped_scan():
+    return {
+        "targets": list(_TARGETS),
+        "vllm_versions": ["978ffa43", "v0.34.0"],
+        "version_targets": {
+            "978ffa43": [
+                "tests/e2e/pull_request/one_card/test_t1.py",
+                "tests/e2e/pull_request/two_card/test_t4.py",
+            ],
+            "v0.34.0": [
+                "tests/e2e/pull_request/one_card/test_t2.py",
+                "tests/e2e/pull_request/one_card/test_t3.py",
+            ],
+        },
+    }
+
+
+def test_route_for_verification_scopes_groups_per_version(monkeypatch, tmp_path):
+    """Each version leg only verifies the targets that failed on it.
+
+    PR 24841's shape: an a2-1 + a3-2 split on main and a lone a2-1 target on
+    the release lane needs three verify jobs, not the four of a cross
+    product.  The legacy ``test_groups`` output stays the collapsed union
+    so the pre-matrix workflow yaml behaves exactly as before.
+    """
+    workspace = _multi_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_FIX_SCOPED_VERSIONS", raising=False)
+
+    groups, matrix, versions = fix._route_for_verification(workspace, _scoped_scan())
+
+    assert [entry["vllm_version"] for entry in matrix] == ["978ffa43", "v0.34.0"]
+    main_groups = json.loads(matrix[0]["test_groups"])
+    release_groups = json.loads(matrix[1]["test_groups"])
+    assert [g["tests"].split() for g in main_groups] == [
+        ["tests/e2e/pull_request/one_card/test_t1.py"],
+        ["tests/e2e/pull_request/two_card/test_t4.py"],
+    ]
+    assert [g["tests"].split() for g in release_groups] == [
+        ["tests/e2e/pull_request/one_card/test_t2.py", "tests/e2e/pull_request/one_card/test_t3.py"],
+    ]
+    # The legacy output is the collapsed union, not one group per (family,
+    # version): the old yaml's cross product must not double the runners.
+    assert [g["tests"].split() for g in groups] == [
+        [
+            "tests/e2e/pull_request/one_card/test_t1.py",
+            "tests/e2e/pull_request/one_card/test_t2.py",
+            "tests/e2e/pull_request/one_card/test_t3.py",
+        ],
+        ["tests/e2e/pull_request/two_card/test_t4.py"],
+    ]
+    assert versions == ["978ffa43", "v0.34.0"]
+    # Each version's routing input is a distinct evidence file.
+    assert (tmp_path / "fix" / "failed-targets-978ffa43.txt").exists()
+    assert (tmp_path / "fix" / "failed-targets-v0.34.0.txt").exists()
+
+
+def test_route_for_verification_falls_back_without_a_map(monkeypatch, tmp_path):
+    """No per-version association: every version leg verifies the union."""
+    workspace = _multi_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_FIX_SCOPED_VERSIONS", raising=False)
+    scan = {"targets": list(_TARGETS), "vllm_versions": ["978ffa43", "v0.34.0"]}
+
+    groups, matrix, versions = fix._route_for_verification(workspace, scan)
+
+    assert len(groups) == 2
+    assert [entry["vllm_version"] for entry in matrix] == ["978ffa43", "v0.34.0"]
+    for entry in matrix:
+        assert json.loads(entry["test_groups"]) == groups
+    assert versions == ["978ffa43", "v0.34.0"]
+
+
+def test_route_for_verification_can_restore_the_cross_product(monkeypatch, tmp_path):
+    """MAIN2MAIN_FIX_SCOPED_VERSIONS=0 ignores the association."""
+    workspace = _multi_bucket_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv("MAIN2MAIN_FIX_SCOPED_VERSIONS", "0")
+
+    groups, matrix, versions = fix._route_for_verification(workspace, _scoped_scan())
+
+    assert len(groups) == 2
+    for entry in matrix:
+        assert json.loads(entry["test_groups"]) == groups
+    assert versions == ["978ffa43", "v0.34.0"]
+
+
 def test_sync_fork_main_leases_the_tip_it_read(monkeypatch, tmp_path):
     pushes = []
     monkeypatch.setattr(fix, "fetch_upstream", lambda ws: "a" * 40)

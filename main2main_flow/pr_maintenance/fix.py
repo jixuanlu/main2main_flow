@@ -701,6 +701,27 @@ def _scan_document(
     }
 
 
+def _version_targets_from_records(content: list[dict], vllm_versions: list[str]) -> dict[str, list[str]]:
+    """Group the failed targets under the vLLM version each failed on.
+
+    A target is verified on the version(s) it actually failed on, not on
+    every version of a cross product — a skewed failure split (one a2-1
+    target on the release lane) must not fan the other lane's runner
+    groups onto it too.  A record whose vLLM version could not be resolved
+    keeps the conservative behaviour: its targets join every known
+    version, which is exactly what the flat cross product ran.
+    """
+    version_targets: dict[str, list[str]] = {ref: [] for ref in vllm_versions}
+    for record in content:
+        ref = record.get("vllm_ref")
+        for target in record.get("targets") or []:
+            buckets = [version_targets[ref]] if ref else list(version_targets.values())
+            for bucket in buckets:
+                if target not in bucket:
+                    bucket.append(target)
+    return version_targets
+
+
 def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) -> int:
     """Collect and classify the round's failures; write the evidence."""
     classify_log = _monitor().classify_log
@@ -909,6 +930,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             if match:
                 vllm_refs.append(match.group(1))
     vllm_versions = list(dict.fromkeys(vllm_refs))
+    version_targets = _version_targets_from_records(content, vllm_versions)
 
     # Never publish an unverified fix: a content failure of a test job with no
     # parsable pytest target makes `has_targets=false`, which skips the verify
@@ -966,6 +988,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         targets=targets,
         precommit_failed=precommit_failed,
         vllm_versions=vllm_versions,
+        version_targets=version_targets,
     )
     _write_scan_evidence(evidence, document, records, superseded, cancelled)
 
@@ -1138,7 +1161,9 @@ def _collapse_groups(groups: list[dict]) -> list[dict]:
     return result
 
 
-def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
+def _route_targets(
+    workspace: Path, targets: list[str], list_name: str = "failed-targets.txt"
+) -> list[dict]:
     """Route the failed targets through the repo's own selection script.
 
     ``select_tests.py`` maps each target to the runner group CI itself uses
@@ -1161,7 +1186,7 @@ def _route_targets(workspace: Path, targets: list[str]) -> list[dict]:
         raise RuntimeError("pyyaml is not available for select_tests.py")
     if not (workspace / SELECT_TESTS).is_file():
         raise RuntimeError(f"{SELECT_TESTS} not found in the workspace")
-    list_file = FIX_DIR / "failed-targets.txt"
+    list_file = FIX_DIR / list_name
     list_file.parent.mkdir(parents=True, exist_ok=True)
     list_file.write_text("\n".join(targets) + "\n", encoding="utf-8")
     env = {key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"}
@@ -1251,6 +1276,80 @@ def _fail(pr: int, body: str, reason: str) -> int:
     comment(pr, body)
     print(f"[main2main-pr] {reason}", file=sys.stderr)
     return 1
+
+
+def _version_target_map(scan: dict) -> dict[str, list[str]] | None:
+    """Return the scan's per-version target map when it fully covers the targets.
+
+    An absent, empty or partial map (an old evidence round, a version that
+    could not be resolved for every record) falls back to the flat
+    cross-version verification instead of silently skipping a target's
+    verification.
+    """
+    mapping = scan.get("version_targets")
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    covered = {target for targets in mapping.values() for target in targets}
+    if not covered or not set(scan.get("targets") or []) <= covered:
+        return None
+    return mapping
+
+
+def _targets_list_name(version: str) -> str:
+    """Evidence file name for one version's routing input."""
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "-", version).strip("-") or "unknown"
+    return f"failed-targets-{safe}.txt"
+
+
+def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], list[dict], list[str]]:
+    """Route the failed targets, per vLLM version when the scan associated them.
+
+    Returns ``(groups, verify_matrix, vllm_versions)``:
+
+    * ``groups`` is the collapsed union of every version's groups — the
+      shape the pre-matrix workflow yaml consumed, kept so the rollout is
+      backward compatible (the old yaml cross-products it over all
+      versions exactly as before);
+    * ``verify_matrix`` is one entry per version leg, each carrying only
+      the groups of the targets that failed on THAT version, as the
+      matrix-include payload the verify job fans out on;
+    * ``vllm_versions`` stays the flat version list for the same legacy
+      consumers.
+
+    ``MAIN2MAIN_FIX_SCOPED_VERSIONS=0`` restores the cross product: every
+    version verifies the union of the failed targets.
+    """
+    targets = list(scan.get("targets") or [])
+    scoped = os.environ.get("MAIN2MAIN_FIX_SCOPED_VERSIONS", "1") != "0"
+    mapping = _version_target_map(scan) if scoped else None
+    if mapping:
+        groups: list[dict] = []
+        verify_matrix: list[dict] = []
+        for version, version_targets in mapping.items():
+            if not version_targets:
+                # A version with no attributed target has nothing to verify.
+                continue
+            version_groups = _route_targets(workspace, version_targets, list_name=_targets_list_name(version))
+            verify_matrix.append(
+                {
+                    "vllm_version": version,
+                    "test_groups": json.dumps(version_groups, separators=(",", ":")),
+                }
+            )
+            print(
+                f"[main2main-pr] apply: routed {len(version_targets)} target(s) on vllm@{version} "
+                f"into {len(version_groups)} group(s)",
+                file=sys.stderr,
+            )
+            groups.extend(version_groups)
+        # Re-collapse so the legacy output stays one group per family with
+        # the union of the tests, not one per (family, version).
+        return _collapse_groups(groups), verify_matrix, list(mapping)
+    groups = _route_targets(workspace, targets)
+    vllm_versions = list(scan.get("vllm_versions") or []) or [_read_pin(workspace)]
+    union = json.dumps(groups, separators=(",", ":"))
+    verify_matrix = [{"vllm_version": version, "test_groups": union} for version in vllm_versions]
+    return groups, verify_matrix, vllm_versions
 
 
 def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | None = None) -> int:
@@ -1394,7 +1493,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         # Routing runs before anything is published: an unroutable target
         # means the verification could never be targeted, so there is no
         # point leaving a branch behind.
-        groups = _route_targets(workspace, list(scan.get("targets", [])))
+        groups, verify_matrix, vllm_versions = _route_for_verification(workspace, scan)
         base_sha = _sync_fork_main(workspace)
         git_net(
             workspace,
@@ -1415,11 +1514,11 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
 
     print(
         f"[main2main-pr] apply: published {verify_branch} ({new_sha[:12]}) on fork main "
-        f"{base_sha[:12]}; {len(groups)} routed group(s) for {len(scan.get('targets', []))} target(s)",
+        f"{base_sha[:12]}; {len(groups)} routed group(s) for {len(scan.get('targets', []))} target(s) "
+        f"over {len(verify_matrix)} version leg(s)",
         file=sys.stderr,
     )
 
-    vllm_versions = list(scan.get("vllm_versions") or []) or [_read_pin(workspace)]
     print(
         json.dumps(
             {
@@ -1429,6 +1528,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
                 "verify_branch": verify_branch,
                 "verify_sha": new_sha,
                 "test_groups": json.dumps(groups, separators=(",", ":")),
+                "verify_matrix": verify_matrix,
                 "has_targets": bool(groups),
                 "vllm_versions": json.dumps(vllm_versions),
                 "base_sha": base_sha,
