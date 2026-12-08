@@ -2,6 +2,7 @@
 """Fix-chain tests for the main2main PR maintenance commands."""
 
 import json
+import subprocess
 
 import pytest
 
@@ -105,8 +106,7 @@ def test_extract_failed_targets_survives_the_gh_line_prefix():
     # That is what round 1 of PR 24841 actually read: 15.5 MB, three FAILED
     # lines, zero parsed targets -> the scan refused its own evidence.
     prefixed = "".join(
-        "cpu-ut (vllm@978ffa43) / cpu-ut card-(part 1-1)\trun-selected-tests\t"
-        f"2026-12-07T16:20:00.1234567Z {line}\n"
+        f"cpu-ut (vllm@978ffa43) / cpu-ut card-(part 1-1)\trun-selected-tests\t2026-12-07T16:20:00.1234567Z {line}\n"
         for line in ANSI_FAILED_LOG.splitlines()
     )
     assert fix._extract_failed_targets(prefixed) == [
@@ -579,9 +579,7 @@ def test_scan_does_not_call_a_cancelled_only_head_green(monkeypatch, tmp_path, c
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
-    monkeypatch.setattr(
-        fix, "_await_checks", lambda repo, sha, minutes: [check("e2e", "cancelled", "30", "300")]
-    )
+    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("e2e", "cancelled", "30", "300")])
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "not a green verdict" in comments[0]
@@ -796,6 +794,7 @@ def test_apply_fixes_and_publishes_the_verification_branch(monkeypatch, tmp_path
     monkeypatch.setattr(fix, "_route_targets", fake_route)
     monkeypatch.setattr(fix, "_sync_fork_main", fake_sync)
     monkeypatch.setattr(fix, "git", fake_git)
+    monkeypatch.setattr(fix, "git_net", fake_git)
     monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", summary_path)
 
     assert fix.apply_stage(7, 1, workspace, evidence) == 0
@@ -834,6 +833,7 @@ def test_apply_round_two_continues_from_the_previous_branch(monkeypatch, tmp_pat
     monkeypatch.setattr(fix, "_route_targets", lambda ws, targets: [])
     monkeypatch.setattr(fix, "_sync_fork_main", lambda ws: "basesha")
     monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: "")
+    monkeypatch.setattr(fix, "git_net", lambda ws, *args, **kwargs: "")
     monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", tmp_path / "fix-summary.json")
 
     assert fix.apply_stage(7, 2, workspace, evidence) == 0
@@ -861,7 +861,7 @@ def test_apply_stops_when_the_lint_gate_fails(monkeypatch, tmp_path):
 
     assert fix.apply_stage(7, 1, workspace, evidence) == 1
     assert comments and "ruff still fails" in comments[0]
-    assert pushed == []
+    assert not any(args[0] == "push" for args in pushed)
 
 
 def test_apply_stops_when_the_agent_changes_nothing(monkeypatch, tmp_path):
@@ -885,6 +885,95 @@ def test_apply_stops_when_the_agent_changes_nothing(monkeypatch, tmp_path):
     assert fix.apply_stage(7, 1, workspace, evidence) == 1
     assert comments and "no code changes" in comments[0]
     assert "upstream-inherited" in comments[0]
+    # The comment must carry evidence of its own, not just the agent's story.
+    assert "Diagnostics" in comments[0]
+    assert (evidence / "no-changes.md").exists()
+
+
+def test_sync_fork_main_leases_the_tip_it_read(monkeypatch, tmp_path):
+    pushes = []
+    monkeypatch.setattr(fix, "fetch_upstream", lambda ws: "a" * 40)
+    monkeypatch.setattr(fix, "ls_remote", lambda ws, ref: "b" * 40)
+    monkeypatch.setattr(fix, "git_net", lambda ws, *args, **kwargs: pushes.append(args) or "")
+
+    assert fix._sync_fork_main(tmp_path) == "a" * 40
+    assert f"--force-with-lease=refs/heads/main:{'b' * 40}" in pushes[0]
+    assert pushes[0][-1] == f"{'a' * 40}:refs/heads/main"
+
+
+def test_sync_fork_main_creates_main_when_the_fork_has_none(monkeypatch, tmp_path):
+    pushes = []
+    monkeypatch.setattr(fix, "fetch_upstream", lambda ws: "a" * 40)
+    monkeypatch.setattr(fix, "ls_remote", lambda ws, ref: "")
+    monkeypatch.setattr(fix, "git_net", lambda ws, *args, **kwargs: pushes.append(args) or "")
+
+    fix._sync_fork_main(tmp_path)
+
+    assert not any(str(arg).startswith("--force-with-lease") for arg in pushes[0])
+
+
+def test_apply_folds_back_a_commit_the_agent_made_itself(tmp_path):
+    """A self-committed fix must not be reported as "no code changes"."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(workspace), *args], text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Local Test")
+    git("config", "user.email", "test@example.invalid")
+    (workspace / "feature.py").write_text("value = 1\n")
+    git("add", "feature.py")
+    git("commit", "-qm", "initial")
+    entry = git("rev-parse", "HEAD")
+
+    # The prompt forbids it, models still do it.
+    (workspace / "feature.py").write_text("value = 2\n")
+    git("commit", "-qam", "fix: agent commit")
+
+    recovered = fix._recover_agent_commit(workspace, entry)
+
+    assert "1 agent commit" in recovered
+    assert git("rev-parse", "HEAD") == entry
+    assert fix.changed_paths(workspace) == ["feature.py"]
+
+
+def test_no_changes_report_persists_the_diagnostics(tmp_path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    result = _AgentResult()
+    result.stdout = '{"type":"tool","name":"write","state":{"error":"no such file"}}\n'
+
+    text = fix._no_changes_report(workspace, "", result, evidence)
+
+    assert "Diagnostics" in text
+    report = (evidence / "no-changes.md").read_text(encoding="utf-8")
+    assert "agent transcript" in report
+    assert "no such file" in report
+
+
+def test_fix_prompt_names_the_workspace_and_its_self_check(tmp_path):
+    prompt = agent.build_fix_prompt({"digest": "d"}, 1, workspace=tmp_path)
+    assert str(tmp_path) in prompt
+    assert "status --porcelain" in prompt
+
+
+def test_fix_prompt_without_a_workspace_stays_short():
+    prompt = agent.build_fix_prompt({"digest": "d"}, 1)
+    assert "status --porcelain" not in prompt
+
+
+def test_write_trace_is_capped(tmp_path):
+    path = tmp_path / "agent-trace.jsonl"
+
+    agent.write_trace("x" * (agent.TRACE_LIMIT + 100), path)
+
+    text = path.read_text(encoding="utf-8")
+    assert "trace truncated" in text
+    assert len(text) < agent.TRACE_LIMIT + 200
 
 
 # --- Write-back stage ---

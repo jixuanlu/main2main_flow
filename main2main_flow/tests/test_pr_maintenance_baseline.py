@@ -10,7 +10,7 @@ _HEAD_SHA = "5" * 40
 
 
 def _fake_git(subjects, pushes, fail=None):
-    """A ``workspace.git`` stand-in driven by canned log/rev-parse output."""
+    """A ``workspace.git``/``workspace.git_net`` stand-in driven by canned output."""
 
     def git(repo, *args, check=True, env=None):
         if args[0] == "fetch":
@@ -40,8 +40,14 @@ def _subjects(baseline_new="bbbbbbbb", branch_new="bbbbbbbb"):
 
 
 def _patch(monkeypatch, subjects, pushes, fail=None, gh_json=None):
-    monkeypatch.setattr(baseline_sync, "git", _fake_git(subjects, pushes, fail=fail))
-    monkeypatch.setattr(baseline_sync, "credential_env", lambda: {})
+    fake = _fake_git(subjects, pushes, fail=fail)
+    monkeypatch.setattr(baseline_sync, "git", fake)
+
+    def fake_net(repo, *args, what="git", timeout=0):
+        # git_net only adds the route argument; the canned answers are shared.
+        return fake(repo, *args)
+
+    monkeypatch.setattr(baseline_sync, "git_net", fake_net)
 
     def unexpected(args):
         pytest.fail("the compare API was not expected here")
@@ -64,14 +70,11 @@ def test_equal_levels_write_back_without_the_compare_api(monkeypatch, tmp_path):
 
     assert updated is True
     assert "next daily run" in note
-    assert pushes == [
-        (
-            "push",
-            f"--force-with-lease=refs/heads/main2main_baseline:{_BASELINE_SHA}",
-            "origin",
-            "HEAD:refs/heads/main2main_baseline",
-        )
-    ]
+    assert len(pushes) == 1
+    command = pushes[0]
+    assert command[0] == "push"
+    assert f"--force-with-lease=refs/heads/main2main_baseline:{_BASELINE_SHA}" in command
+    assert command[-1] == "HEAD:refs/heads/main2main_baseline"
 
 
 def test_a_newer_branch_is_compared_then_pushed(monkeypatch, tmp_path):

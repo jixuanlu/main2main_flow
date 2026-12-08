@@ -46,18 +46,27 @@ import time
 import zipfile
 from pathlib import Path
 
-from .agent import DEFAULT_MODEL, FIX_SUMMARY_FILE, build_fix_prompt, load_fix_summary, run_agent
+from .agent import (
+    DEFAULT_MODEL,
+    FIX_SUMMARY_FILE,
+    build_fix_prompt,
+    load_fix_summary,
+    run_agent,
+    write_trace,
+)
 from .baseline_sync import update_baseline_if_current
 from .github import comment, gh_json, rearm_ci
 from .lint_guard import lint_gate, pip_install
 from .policy import AUTO_HEAD_REPO, GITHUB_REPO, is_auto_pr
 from .review import drop_ci_changes, snapshot_ci_config
 from .workspace import (
+    PUSH_TIMEOUT,
     changed_paths,
     commit_changes,
-    credential_env,
     fetch_upstream,
     git,
+    git_net,
+    ls_remote,
     prepare_workspace,
     push_with_lease,
 )
@@ -68,6 +77,10 @@ EVIDENCE_DIR = FIX_DIR / "evidence"
 # subdirectory and removed again before the fix is committed.
 EVIDENCE_SUBDIR = "evidence"
 DEFAULT_WORKSPACE = Path("/tmp/main2main-pr/repo")
+# Bounds for the "the agent changed nothing" diagnostic: the transcript tail
+# is JSONL (it repeats the prompt) and the comment must stay readable.
+_NO_CHANGES_TRANSCRIPT = 6000
+_NO_CHANGES_COMMENT = 2000
 
 VERIFY_BRANCH_TEMPLATE = "main2main/fix/{pr}/r{round}"
 MAX_ROUNDS = 2
@@ -988,23 +1001,32 @@ def _sync_fork_main(workspace: Path) -> str:
     ``_selected_tests.yaml`` rebases its checkout onto ``origin main`` — from
     a fork checkout that means the fork's main, so it has to carry the
     upstream state before verification runs.
+
+    The fork's main is the flow's own mirror, so a diverged one is reset with a
+    lease against the tip read first (the ref has a single writer, the flow's
+    concurrency group).  No fetch is needed for that: ``ls-remote`` is one
+    round trip and the tip is all the lease requires.
     """
     sha = fetch_upstream(workspace)
-    try:
-        git(workspace, "push", "origin", f"{sha}:refs/heads/main", env=credential_env())
-    except RuntimeError:
-        # The fork's main is the flow's own mirror; a diverged one is reset
-        # with a lease so the verification base is deterministic again.
-        git(workspace, "fetch", "--no-tags", "origin", "main", env=credential_env())
-        fork_main = git(workspace, "rev-parse", "FETCH_HEAD").strip()
-        git(
-            workspace,
-            "push",
-            f"--force-with-lease=refs/heads/main:{fork_main}",
-            "origin",
-            f"{sha}:refs/heads/main",
-            env=credential_env(),
-        )
+    fork_main = ls_remote(workspace, "refs/heads/main")
+    if fork_main == sha:
+        return sha
+    if fork_main:
+        lease = (f"--force-with-lease=refs/heads/main:{fork_main}",)
+        what = "reset fork main"
+    else:
+        lease = ()
+        what = "create fork main"
+    git_net(
+        workspace,
+        "push",
+        "--progress",
+        *lease,
+        "{url}",
+        f"{sha}:refs/heads/main",
+        what=what,
+        timeout=PUSH_TIMEOUT,
+    )
     return sha
 
 
@@ -1120,6 +1142,88 @@ def verify_precommit(workspace: Path) -> tuple[bool, str]:
     return ok, output
 
 
+def _entry_sha(workspace: Path) -> str:
+    """Return the HEAD the agent starts from (empty when unavailable)."""
+    try:
+        return git(workspace, "rev-parse", "HEAD").strip()
+    except (RuntimeError, OSError):
+        return ""
+
+
+def _recover_agent_commit(workspace: Path, entry_sha: str) -> str:
+    """Fold a commit the agent made back into the working tree.
+
+    The prompt tells the agent not to commit (the harness owns the commit and
+    signs it for DCO), but an agent that commits anyway leaves a clean
+    worktree — which ``changed_paths`` reads as "no changes", so the round is
+    reported as a no-op and nothing is pushed (PR 24841: the summary described
+    the fix, the tree looked untouched).  A soft reset turns that dead end into
+    the normal path.
+    """
+    if not entry_sha:
+        return ""
+    try:
+        head = git(workspace, "rev-parse", "HEAD").strip()
+        if head == entry_sha:
+            return ""
+        count = git(workspace, "rev-list", "--count", f"{entry_sha}..HEAD").strip() or "1"
+        git(workspace, "reset", "--soft", entry_sha)
+    except (RuntimeError, OSError) as exc:
+        print(f"[main2main-pr] agent commit recovery failed: {exc}", file=sys.stderr)
+        return ""
+    return f"folded {count} agent commit(s) back into the working tree"
+
+
+def _no_changes_report(workspace: Path, entry_sha: str, result, evidence_root: Path) -> str:
+    """Explain why a finished agent left no tree change, and persist it.
+
+    "made no code changes" used to be a dead end: the transcript was captured
+    and dropped, so the comment only quoted the agent's own summary.  Collect
+    the git view plus the transcript tail — an agent-made commit, a failed tool
+    call and an edit in some other checkout look different here.
+    """
+
+    def run(*args: str) -> str:
+        try:
+            return git(workspace, *args).strip()
+        except (RuntimeError, OSError):
+            return ""
+
+    sections = [
+        ("git status --porcelain -uall", run("status", "--porcelain", "-uall")),
+        ("git log --oneline -5", run("log", "--oneline", "-5")),
+        ("git reflog -10", run("reflog", "-10")),
+        ("git stash list", run("stash", "list")),
+        (
+            f"git rev-list --count {entry_sha[:12] or '<entry>'}..HEAD",
+            run("rev-list", "--count", f"{entry_sha}..HEAD") if entry_sha else "",
+        ),
+    ]
+    # The workflow's own checkout sits next to the workspace; an agent that
+    # edited it instead would leave this dirty.
+    stray = Path("/__w/vllm-ascend/vllm-ascend")
+    if stray.is_dir():
+        try:
+            status = git(stray, "status", "--porcelain", "-uall").strip()
+            sections.append((f"{stray} status --porcelain", status))
+        except (RuntimeError, OSError):
+            pass
+    transcript = (getattr(result, "stdout", "") or "")[-_NO_CHANGES_TRANSCRIPT:]
+
+    report = ["# Why the fix agent left no tree change", ""]
+    for title, value in sections:
+        report += [f"## {title}", "", "```", value or "(empty)", "```", ""]
+    report += ["## agent transcript (tail)", "", "```", transcript or "(empty)", "```", ""]
+    try:
+        evidence_root.mkdir(parents=True, exist_ok=True)
+        (evidence_root / "no-changes.md").write_text("\n".join(report), encoding="utf-8")
+    except OSError as exc:
+        print(f"[main2main-pr] could not write no-changes.md: {exc}", file=sys.stderr)
+
+    compact = "\n".join(f"{title}: {value or '(empty)'}" for title, value in sections)
+    return "The worktree is unchanged. Diagnostics:\n\n```\n" + compact[:_NO_CHANGES_COMMENT] + "\n```"
+
+
 def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | None = None) -> int:
     """Fix the failures, verify the cheap gates, publish the verify branch."""
     evidence_root = evidence_root or EVIDENCE_DIR
@@ -1159,11 +1263,14 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         shutil.rmtree(evidence_in_tree)
     shutil.copytree(evidence_root, evidence_in_tree)
 
+    # What the agent starts from: a commit it makes itself (against the
+    # prompt) is folded back with a soft reset before "no changes" is decided.
+    entry_sha = _entry_sha(workspace)
     ci_snapshot = snapshot_ci_config(workspace)
     FIX_SUMMARY_FILE.parent.mkdir(parents=True, exist_ok=True)
     FIX_SUMMARY_FILE.unlink(missing_ok=True)
     model = os.environ.get("MAIN2MAIN_MODEL", DEFAULT_MODEL)
-    prompt = build_fix_prompt(scan, round_no)
+    prompt = build_fix_prompt(scan, round_no, workspace=workspace)
     try:
         result = run_agent(prompt, workspace, model)
     except subprocess.TimeoutExpired:
@@ -1172,10 +1279,14 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
     except OSError as exc:
         comment(pr, f"[Bot]: main2main fix agent could not be launched.\n\n```\n{exc}\n```")
         return 1
+    write_trace(result.stdout, evidence_root / f"agent-trace-r{round_no}.jsonl")
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "no output").strip()[-2000:]
         comment(pr, f"[Bot]: main2main fix agent failed (exit {result.returncode}).\n\n```\n{detail}\n```")
         return 1
+    recovered = _recover_agent_commit(workspace, entry_sha)
+    if recovered:
+        print(f"[main2main-pr] {recovered}", file=sys.stderr)
 
     blocked = drop_ci_changes(workspace, ci_snapshot)
     if blocked:
@@ -1199,8 +1310,15 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
     if not ok:
         # One bounded in-job retry: hand the gate output back to the agent.
         try:
-            retry = run_agent(build_fix_prompt(scan, round_no, gate_retry=gate_output), workspace, model)
-            if retry.returncode != 0:
+            retry = run_agent(
+                build_fix_prompt(scan, round_no, gate_retry=gate_output, workspace=workspace),
+                workspace,
+                model,
+            )
+            write_trace(retry.stdout, evidence_root / f"agent-trace-r{round_no}-retry.jsonl")
+            if retry.returncode == 0:
+                _recover_agent_commit(workspace, entry_sha)
+            else:
                 print("[main2main-pr] fix retry agent failed; the gate decides", file=sys.stderr)
         except (subprocess.TimeoutExpired, OSError) as exc:
             print(f"[main2main-pr] fix retry agent launch failed: {exc}", file=sys.stderr)
@@ -1221,6 +1339,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         body = "[Bot]: the main2main fix agent made no code changes, so nothing was pushed."
         if summary:
             body += f"\n\n{summary}"
+        body += "\n\n" + _no_changes_report(workspace, entry_sha, result, evidence_root)
         comment(pr, body)
         return 1
 
@@ -1233,7 +1352,16 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         # point leaving a branch behind.
         groups = _route_targets(workspace, list(scan.get("targets", [])))
         base_sha = _sync_fork_main(workspace)
-        git(workspace, "push", "--force", "origin", f"HEAD:refs/heads/{verify_branch}", env=credential_env())
+        git_net(
+            workspace,
+            "push",
+            "--progress",
+            "--force",
+            "{url}",
+            f"HEAD:refs/heads/{verify_branch}",
+            what=f"publish {verify_branch}",
+            timeout=PUSH_TIMEOUT,
+        )
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         comment(
             pr,

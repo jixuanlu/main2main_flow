@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
@@ -59,6 +60,30 @@ def load_fix_summary() -> dict:
         return {}
 
 
+TRACE_LIMIT = 2_000_000
+
+
+def write_trace(output: str, path: Path) -> None:
+    """Persist the agent's JSONL transcript, head and tail capped.
+
+    ``run_agent`` captures the transcript, so without this it is lost the
+    moment the process exits — which left "the agent made no changes"
+    undiagnosable (PR 24841).  The job log stays readable: the caller points at
+    this file, it does not print it.
+    """
+    if not output:
+        return
+    data = output
+    if len(data) > TRACE_LIMIT:
+        half = TRACE_LIMIT // 2
+        data = f"{data[:half]}\n... [trace truncated: {len(output)} chars] ...\n{data[-half:]}"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data, encoding="utf-8", errors="replace")
+    except OSError as exc:  # a lost trace must never fail the round
+        print(f"[main2main-pr] could not write {path}: {exc}", file=sys.stderr)
+
+
 def build_prompt(findings: list[dict], threads: list[dict]) -> str:
     """Build the agent prompt that addresses the collected feedback."""
     return "\n".join(
@@ -84,12 +109,20 @@ def build_prompt(findings: list[dict], threads: list[dict]) -> str:
     )
 
 
-def build_fix_prompt(evidence: dict, round_no: int, gate_retry: str = "") -> str:
+def build_fix_prompt(
+    evidence: dict,
+    round_no: int,
+    gate_retry: str = "",
+    workspace: Path | None = None,
+) -> str:
     """Build the agent prompt for one CI-fix round.
 
     *evidence* is the scan stage's ``scan.json``; its ``digest`` carries the
     failing-job summary and points at the log files the scan stage copied
-    into the workspace's ``evidence/`` directory.
+    into the workspace's ``evidence/`` directory.  *workspace* is stated
+    explicitly (and self-checked) because an agent that edits another checkout
+    finishes "successfully" with an unchanged worktree, which the caller can
+    only read as a no-op.
     """
     lines = [
         "You are fixing the failing CI of a vLLM Ascend main2main pull request.",
@@ -102,6 +135,16 @@ def build_fix_prompt(evidence: dict, round_no: int, gate_retry: str = "") -> str
         "- Read the referenced evidence log files before changing code.",
         "- Do not run git commit or git push; the harness commits and publishes.",
         "- Run `ruff check` and `ruff format` on the Python files you change when ruff is available.",
+    ]
+    if workspace is not None:
+        lines += [
+            f"- The repository is checked out at {workspace}; edit files only there.",
+            "- Every other checkout on this machine is read-only — an edit outside",
+            "  the workspace is lost and makes this round look like a no-op.",
+            f"- Before writing the summary, run `git -C {workspace} status --porcelain`;",
+            "  if none of your edits are listed, you edited the wrong tree — fix that first.",
+        ]
+    lines += [
         f"- After editing, write {FIX_SUMMARY_FILE} with this schema:",
         '  {"summary": "...", "files": ["..."], "targets_fixed": ["tests/..."], "notes": "..."}',
         "",

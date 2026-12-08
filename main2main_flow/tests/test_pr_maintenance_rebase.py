@@ -83,6 +83,7 @@ def test_push_with_lease_pins_the_checked_out_head(monkeypatch, repo):
         captured.append(command)
         return _Result()
 
+    monkeypatch.delenv("MAIN2MAIN_PUSH_TOKEN", raising=False)
     monkeypatch.setattr(ws.subprocess, "run", fake_run)
     ws.push_with_lease(repo, "main2main_auto", "abc123")
 

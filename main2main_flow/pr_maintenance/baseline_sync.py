@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 from .github import gh_json
-from .workspace import credential_env, git
+from .workspace import PUSH_TIMEOUT, git, git_net
 
 BASELINE_REF = "main2main_baseline"
 
@@ -58,7 +58,17 @@ def update_baseline_if_current(workspace: Path) -> tuple[bool, str]:
     """
     remote_ref = f"refs/heads/{BASELINE_REF}"
     try:
-        git(workspace, "fetch", "--no-tags", "origin", BASELINE_REF, env=credential_env())
+        # The baseline lives on the private fork, so both calls must carry the
+        # token in the URL (see ``remotes.py``).
+        git_net(
+            workspace,
+            "fetch",
+            "--no-tags",
+            "--progress",
+            "{url}",
+            BASELINE_REF,
+            what=f"fetch {BASELINE_REF}",
+        )
         baseline_sha = git(workspace, "rev-parse", "FETCH_HEAD").strip()
         baseline_vllm = _sync_vllm_sha(workspace, "FETCH_HEAD")
         branch_vllm = _sync_vllm_sha(workspace, "HEAD")
@@ -71,13 +81,15 @@ def update_baseline_if_current(workspace: Path) -> tuple[bool, str]:
                 f"the baseline is already at `{baseline_vllm[:8]}`)",
             )
         new_head = git(workspace, "rev-parse", "HEAD").strip()
-        git(
+        git_net(
             workspace,
             "push",
+            "--progress",
             f"--force-with-lease={remote_ref}:{baseline_sha}",
-            "origin",
+            "{url}",
             f"HEAD:{remote_ref}",
-            env=credential_env(),
+            what=f"push {BASELINE_REF}",
+            timeout=PUSH_TIMEOUT,
         )
     except RuntimeError as exc:
         print(f"[main2main-pr] baseline write-back failed: {exc}", file=sys.stderr)
