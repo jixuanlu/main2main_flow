@@ -55,6 +55,19 @@ def test_build_prompt_mentions_every_item():
     assert "resolution.json" in prompt
 
 
+def test_build_prompt_names_the_workspace_and_forbids_commits(tmp_path):
+    prompt = agent.build_prompt([finding("F001")], [], workspace=tmp_path)
+    assert str(tmp_path) in prompt
+    assert "Do not run git commit or git push" in prompt
+    assert f"git -C {tmp_path} status --porcelain" in prompt
+
+
+def test_build_prompt_stays_usable_without_a_workspace():
+    prompt = agent.build_prompt([finding("F001")], [])
+    assert "F001" in prompt
+    assert "Do not run git commit or git push" in prompt
+
+
 # --- Agent invocation ---
 
 
@@ -249,6 +262,7 @@ def test_resolve_review_announces_a_baseline_write_back(monkeypatch, tmp_path):
 
 def test_resolve_review_pushes_nothing_when_the_agent_changes_nothing(monkeypatch, tmp_path):
     pushed = []
+    comments = []
     monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
     monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
     monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001"}])
@@ -257,12 +271,75 @@ def test_resolve_review_pushes_nothing_when_the_agent_changes_nothing(monkeypatc
     monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
     monkeypatch.setattr(review, "changed_paths", lambda ws: [])
     monkeypatch.setattr(review, "push_with_lease", lambda *args: pushed.append(args))
-    monkeypatch.setattr(review, "comment", lambda pr, body: None)
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
     assert pushed == []
+    # A benign no-op still carries the diagnostics that prove the round was
+    # really empty (and not an edit in a different checkout).
+    assert comments and "made no code changes" in comments[0]
+    assert "Diagnostics" in comments[0]
+    assert (tmp_path / "no-changes.md").exists()
+
+
+def test_resolve_review_fails_when_the_agent_claims_fixes_but_changed_nothing(monkeypatch, tmp_path):
+    """A report that claims fixes over a clean tree is a lost round, not a no-op (PR 25072)."""
+    pushed = []
+    comments = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001"}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(review, "run_agent", lambda prompt, ws, model=None: _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: [])
+    monkeypatch.setattr(
+        review,
+        "load_resolution",
+        lambda: {
+            "items": [{"id": "F001", "status": "fixed", "note": "done"}],
+            "summary": "applied the fixes",
+        },
+    )
+    monkeypatch.setattr(review, "push_with_lease", lambda *args: pushed.append(args))
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 1
+    assert pushed == []
+    assert comments and "lost, not applied" in comments[0]
+    assert (tmp_path / "no-changes.md").exists()
+
+
+def test_resolve_review_folds_back_a_commit_the_agent_made_itself(monkeypatch, repo, tmp_path):
+    """A self-committed fix must not be reported as "no code changes"."""
+    order = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001", "comment_id": 1}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+
+    def agent_commits(prompt, ws, model=None):
+        (repo / "feature.py").write_text("value = 2\n")
+        subprocess.check_output(["git", "-C", str(repo), "commit", "-qam", "agent commit"])
+        return _AgentResult()
+
+    monkeypatch.setattr(review, "run_agent", agent_commits)
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
+    monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
+    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
+    monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+
+    assert review.resolve_review(7, repo, (), "alice") == 0
+    assert order == ["push", "rearm", "publish"]
+    # The recovery unfolded the agent commit, so the harness's own commit on
+    # top carries the fix into the pushed head.
+    show = subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:feature.py"], text=True)
+    assert "value = 2" in show
 
 
 def test_resolve_review_discards_ci_edits(monkeypatch, tmp_path):

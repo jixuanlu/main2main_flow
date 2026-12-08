@@ -21,7 +21,17 @@ from pathlib import Path
 from main2main_flow.scripts.utils.ci_config_guard import restore as restore_guarded_files
 from main2main_flow.scripts.utils.ci_config_guard import snapshot as snapshot_guarded_files
 
-from .agent import AGENT_SUMMARY_FILE, DEFAULT_MODEL, build_prompt, load_resolution, run_agent
+from .agent import (
+    AGENT_SUMMARY_FILE,
+    DEFAULT_MODEL,
+    build_prompt,
+    entry_sha,
+    load_resolution,
+    no_changes_report,
+    recover_agent_commit,
+    run_agent,
+    write_trace,
+)
 from .baseline_sync import update_baseline_if_current
 from .github import (
     ai_findings,
@@ -122,6 +132,51 @@ def publish_review_outcome(
         )
 
 
+def _report_unchanged_tree(
+    pr: int, workspace: Path, entry: str, result, resolution: dict
+) -> int:
+    """Explain a clean tree after the agent ran, and fail on a contradiction.
+
+    An agent that commits its own edits (the prompt forbids it) or edits
+    another checkout leaves a clean worktree, which used to be reported as a
+    benign no-op quoting the agent's own "applied fixes" summary and exiting
+    0 (PR 25072).  Diagnostics are always persisted; when the agent's own
+    report marks items ``fixed`` that are not in the tree, the round fails
+    loudly instead of shipping a self-contradictory comment.
+    """
+    diagnostics = no_changes_report(workspace, entry, result, AGENT_SUMMARY_FILE.parent)
+    summary = resolution.get("summary", "")
+    claimed = [
+        item.get("id", "?")
+        for item in resolution.get("items", [])
+        if isinstance(item, dict) and item.get("status") == "fixed"
+    ]
+    if claimed:
+        body = (
+            "[Bot]: the review-resolution agent reported "
+            f"{len(claimed)} finding(s) as fixed ({', '.join(claimed)}), but the worktree is "
+            "unchanged — those fixes were lost, not applied. Nothing was pushed."
+        )
+        if summary:
+            body += f"\n\n{summary}"
+        body += f"\n\n{diagnostics}"
+        comment(pr, body)
+        print(
+            "[main2main-pr] agent claims fixes but left no tree change; see no-changes.md",
+            file=sys.stderr,
+        )
+        return 1
+    body = (
+        "[Bot]: the review-resolution agent made no code changes, so nothing was pushed. "
+        "The open findings and threads are unchanged."
+    )
+    if summary:
+        body += f"\n\n{summary}"
+    body += f"\n\n{diagnostics}"
+    comment(pr, body)
+    return 0
+
+
 def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: str) -> int:
     """Address review feedback, push the fixes and publish the outcome."""
     pull = gh_json([f"repos/{GITHUB_REPO}/pulls/{pr}"])
@@ -145,8 +200,11 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
 
     AGENT_SUMMARY_FILE.parent.mkdir(parents=True, exist_ok=True)
     AGENT_SUMMARY_FILE.unlink(missing_ok=True)
+    # What the agent starts from: a commit it makes itself (against the
+    # prompt) is folded back with a soft reset before "no changes" is decided.
+    entry = entry_sha(workspace)
     ci_snapshot = snapshot_ci_config(workspace)
-    prompt = build_prompt(open_findings, threads)
+    prompt = build_prompt(open_findings, threads, workspace=workspace)
     try:
         result = run_agent(prompt, workspace, os.environ.get("MAIN2MAIN_MODEL", DEFAULT_MODEL))
     except subprocess.TimeoutExpired:
@@ -160,6 +218,9 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         print(f"[main2main-pr] agent launch failed: {exc}", file=sys.stderr)
         return 1
 
+    # The transcript is the only record of what the agent actually did; it is
+    # persisted even for a failing run (PR 24841's undiagnosable no-op).
+    write_trace(result.stdout, AGENT_SUMMARY_FILE.parent / "agent-trace.jsonl")
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "no output").strip()[-2000:]
         comment(pr, f"[Bot]: review-resolution agent failed (exit {result.returncode}).\n\n```\n{detail}\n```")
@@ -168,6 +229,11 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
             file=sys.stderr,
         )
         return 1
+
+    # A commit the agent made itself hides its changes from `git status`.
+    recovered = recover_agent_commit(workspace, entry)
+    if recovered:
+        print(f"[main2main-pr] {recovered}", file=sys.stderr)
 
     # Revert forbidden CI edits but keep the agent's code changes.
     blocked = drop_ci_changes(workspace, ci_snapshot)
@@ -195,15 +261,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
 
     paths = changed_paths(workspace)
     if not paths:
-        summary = load_resolution().get("summary", "")
-        body = (
-            "[Bot]: the review-resolution agent made no code changes, so nothing was pushed. "
-            "The open findings and threads are unchanged."
-        )
-        if summary:
-            body += f"\n\n{summary}"
-        comment(pr, body)
-        return 0
+        return _report_unchanged_tree(pr, workspace, entry, result, load_resolution())
 
     try:
         new_sha = commit_changes(workspace, "chore: address main2main review feedback")

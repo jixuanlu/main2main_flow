@@ -50,7 +50,10 @@ from .agent import (
     DEFAULT_MODEL,
     FIX_SUMMARY_FILE,
     build_fix_prompt,
+    entry_sha,
     load_fix_summary,
+    no_changes_report,
+    recover_agent_commit,
     run_agent,
     write_trace,
 )
@@ -77,10 +80,6 @@ EVIDENCE_DIR = FIX_DIR / "evidence"
 # subdirectory and removed again before the fix is committed.
 EVIDENCE_SUBDIR = "evidence"
 DEFAULT_WORKSPACE = Path("/tmp/main2main-pr/repo")
-# Bounds for the "the agent changed nothing" diagnostic: the transcript tail
-# is JSONL (it repeats the prompt) and the comment must stay readable.
-_NO_CHANGES_TRANSCRIPT = 6000
-_NO_CHANGES_COMMENT = 2000
 
 VERIFY_BRANCH_TEMPLATE = "main2main/fix/{pr}/r{round}"
 MAX_ROUNDS = 2
@@ -1153,88 +1152,6 @@ def verify_precommit(workspace: Path) -> tuple[bool, str]:
     return ok, output
 
 
-def _entry_sha(workspace: Path) -> str:
-    """Return the HEAD the agent starts from (empty when unavailable)."""
-    try:
-        return git(workspace, "rev-parse", "HEAD").strip()
-    except (RuntimeError, OSError):
-        return ""
-
-
-def _recover_agent_commit(workspace: Path, entry_sha: str) -> str:
-    """Fold a commit the agent made back into the working tree.
-
-    The prompt tells the agent not to commit (the harness owns the commit and
-    signs it for DCO), but an agent that commits anyway leaves a clean
-    worktree — which ``changed_paths`` reads as "no changes", so the round is
-    reported as a no-op and nothing is pushed (PR 24841: the summary described
-    the fix, the tree looked untouched).  A soft reset turns that dead end into
-    the normal path.
-    """
-    if not entry_sha:
-        return ""
-    try:
-        head = git(workspace, "rev-parse", "HEAD").strip()
-        if head == entry_sha:
-            return ""
-        count = git(workspace, "rev-list", "--count", f"{entry_sha}..HEAD").strip() or "1"
-        git(workspace, "reset", "--soft", entry_sha)
-    except (RuntimeError, OSError) as exc:
-        print(f"[main2main-pr] agent commit recovery failed: {exc}", file=sys.stderr)
-        return ""
-    return f"folded {count} agent commit(s) back into the working tree"
-
-
-def _no_changes_report(workspace: Path, entry_sha: str, result, evidence_root: Path) -> str:
-    """Explain why a finished agent left no tree change, and persist it.
-
-    "made no code changes" used to be a dead end: the transcript was captured
-    and dropped, so the comment only quoted the agent's own summary.  Collect
-    the git view plus the transcript tail — an agent-made commit, a failed tool
-    call and an edit in some other checkout look different here.
-    """
-
-    def run(*args: str) -> str:
-        try:
-            return git(workspace, *args).strip()
-        except (RuntimeError, OSError):
-            return ""
-
-    sections = [
-        ("git status --porcelain -uall", run("status", "--porcelain", "-uall")),
-        ("git log --oneline -5", run("log", "--oneline", "-5")),
-        ("git reflog -10", run("reflog", "-10")),
-        ("git stash list", run("stash", "list")),
-        (
-            f"git rev-list --count {entry_sha[:12] or '<entry>'}..HEAD",
-            run("rev-list", "--count", f"{entry_sha}..HEAD") if entry_sha else "",
-        ),
-    ]
-    # The workflow's own checkout sits next to the workspace; an agent that
-    # edited it instead would leave this dirty.
-    stray = Path("/__w/vllm-ascend/vllm-ascend")
-    if stray.is_dir():
-        try:
-            status = git(stray, "status", "--porcelain", "-uall").strip()
-            sections.append((f"{stray} status --porcelain", status))
-        except (RuntimeError, OSError):
-            pass
-    transcript = (getattr(result, "stdout", "") or "")[-_NO_CHANGES_TRANSCRIPT:]
-
-    report = ["# Why the fix agent left no tree change", ""]
-    for title, value in sections:
-        report += [f"## {title}", "", "```", value or "(empty)", "```", ""]
-    report += ["## agent transcript (tail)", "", "```", transcript or "(empty)", "```", ""]
-    try:
-        evidence_root.mkdir(parents=True, exist_ok=True)
-        (evidence_root / "no-changes.md").write_text("\n".join(report), encoding="utf-8")
-    except OSError as exc:
-        print(f"[main2main-pr] could not write no-changes.md: {exc}", file=sys.stderr)
-
-    compact = "\n".join(f"{title}: {value or '(empty)'}" for title, value in sections)
-    return "The worktree is unchanged. Diagnostics:\n\n```\n" + compact[:_NO_CHANGES_COMMENT] + "\n```"
-
-
 def _fail(pr: int, body: str, reason: str) -> int:
     """Comment the stage failure, echo it to the job log, and exit non-zero.
 
@@ -1296,7 +1213,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
 
     # What the agent starts from: a commit it makes itself (against the
     # prompt) is folded back with a soft reset before "no changes" is decided.
-    entry_sha = _entry_sha(workspace)
+    entry = entry_sha(workspace)
     ci_snapshot = snapshot_ci_config(workspace)
     FIX_SUMMARY_FILE.parent.mkdir(parents=True, exist_ok=True)
     FIX_SUMMARY_FILE.unlink(missing_ok=True)
@@ -1324,7 +1241,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
             f"[Bot]: main2main fix agent failed (exit {result.returncode}).\n\n```\n{detail}\n```",
             f"fix agent failed (exit {result.returncode}): {detail[-500:]}",
         )
-    recovered = _recover_agent_commit(workspace, entry_sha)
+    recovered = recover_agent_commit(workspace, entry)
     if recovered:
         print(f"[main2main-pr] {recovered}", file=sys.stderr)
 
@@ -1357,7 +1274,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
             )
             write_trace(retry.stdout, evidence_root / f"agent-trace-r{round_no}-retry.jsonl")
             if retry.returncode == 0:
-                _recover_agent_commit(workspace, entry_sha)
+                recover_agent_commit(workspace, entry)
             else:
                 print("[main2main-pr] fix retry agent failed; the gate decides", file=sys.stderr)
         except (subprocess.TimeoutExpired, OSError) as exc:
@@ -1379,7 +1296,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         body = "[Bot]: the main2main fix agent made no code changes, so nothing was pushed."
         if summary:
             body += f"\n\n{summary}"
-        body += "\n\n" + _no_changes_report(workspace, entry_sha, result, evidence_root)
+        body += "\n\n" + no_changes_report(workspace, entry, result, evidence_root)
         return _fail(pr, body, "the agent left no tree change; see no-changes.md")
 
     new_sha = commit_changes(workspace, f"fix: repair main2main CI failures (round {round_no})")

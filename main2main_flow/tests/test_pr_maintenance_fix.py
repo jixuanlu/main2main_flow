@@ -1001,7 +1001,7 @@ def test_apply_folds_back_a_commit_the_agent_made_itself(tmp_path):
     (workspace / "feature.py").write_text("value = 2\n")
     git("commit", "-qam", "fix: agent commit")
 
-    recovered = fix._recover_agent_commit(workspace, entry)
+    recovered = fix.recover_agent_commit(workspace, entry)
 
     assert "1 agent commit" in recovered
     assert git("rev-parse", "HEAD") == entry
@@ -1016,7 +1016,7 @@ def test_no_changes_report_persists_the_diagnostics(tmp_path):
     result = _AgentResult()
     result.stdout = '{"type":"tool","name":"write","state":{"error":"no such file"}}\n'
 
-    text = fix._no_changes_report(workspace, "", result, evidence)
+    text = fix.no_changes_report(workspace, "", result, evidence)
 
     assert "Diagnostics" in text
     report = (evidence / "no-changes.md").read_text(encoding="utf-8")
