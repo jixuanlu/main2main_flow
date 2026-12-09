@@ -5,11 +5,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import EACH_STEP_SUMMARY_FILE, ts_print
+
+
+GATE_MODES = ("off", "shadow", "enforce")
+POTENTIAL_GATE_BLOCKS_FILE = "potential_gate_blocks.txt"
+
+
+def interface_gate_mode() -> str:
+    """Read MAIN2MAIN_INTERFACE_GATE; unknown values fall back to shadow."""
+    mode = os.getenv("MAIN2MAIN_INTERFACE_GATE", "shadow").strip().lower()
+    return mode if mode in GATE_MODES else "shadow"
+
+
+def record_gate_candidate(step_dir: str | Path | None, reason: str) -> None:
+    """Record what an enforcing interface gate would block, without blocking.
+
+    The scan, the per-root decisions and the QA review are already advisory.
+    Turning them into a hard gate in one step would fail runs on formatting
+    noise before the real signal is known, so the same verdict is computed and
+    logged first.  MAIN2MAIN_INTERFACE_GATE=off disables even the record.
+    """
+    if interface_gate_mode() == "off":
+        return
+    message = "interface gate would FAIL: " + reason
+    ts_print("[shadow] " + message)
+    annotation = ("[shadow] " + message).replace("%", "%25")
+    annotation = annotation.replace("\r", "%0D").replace("\n", "%0A")
+    print("::warning::" + annotation, flush=True)
+    if step_dir is None:
+        return
+    try:
+        path = Path(step_dir) / POTENTIAL_GATE_BLOCKS_FILE
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(f"- {reason}\n")
+    except OSError as exc:
+        ts_print(f"[shadow] WARNING: cannot record gate candidate: {exc}")
 
 
 def warn_handoff(detail: str) -> None:

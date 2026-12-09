@@ -33,7 +33,9 @@ from main2main_flow.scripts.utils.utils import (FORMAT_TIMEOUT_RC,
                                                 PRE_CI_FORMAT_BEFORE_PATCH_FILE,
                                                 run_format_sh, run_git,
                                                 pip_install_with_fallback,
-                                                ts_print, WORKSPACE_DIR)
+                                                ts_print, WORKSPACE_DIR,
+                                                EACH_STEP_SUMMARY_FILE,
+                                                UPSTREAM_COMMITS_FILE)
 from main2main_flow.scripts.utils.ut_check import (check_ut as _check_ut,
                                                    _numpy_drifted,
                                                    _triton_numpy_spec,
@@ -1848,6 +1850,111 @@ def _check_torch_import_health(repo: Path,
     }
 
 
+_DISPOSITION_HEADING = "upstream commit dispositions"
+_DISPOSITION_ENTRY = re.compile(r"^\s*[-*]\s*\[?`?([0-9a-f]{7,40})`?", re.IGNORECASE)
+_RUNTIME_TAG = re.compile(r"\[runtime\]", re.IGNORECASE)
+
+
+def _disposition_section(text: str) -> tuple[str, bool]:
+    """Return the dispositions section body, and whether its heading exists."""
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("#") and \
+                line.lstrip("#").strip().lower() == _DISPOSITION_HEADING:
+            start = index + 1
+            break
+    if start is None:
+        return text, False
+    end = len(lines)
+    for index in range(start, len(lines)):
+        if lines[index].startswith("## "):
+            end = index
+            break
+    return "\n".join(lines[start:end]), True
+
+
+def _disposition_entries(body: str) -> dict[str, bool]:
+    """Map each sha8 to whether its line carries any reason text."""
+    entries: dict[str, bool] = {}
+    for line in body.splitlines():
+        match = _DISPOSITION_ENTRY.match(line)
+        if not match:
+            continue
+        rest = line[match.end():].strip(" \t-:—–`|")
+        sha = match.group(1)[:8]
+        entries[sha] = entries.get(sha, False) or bool(rest)
+    return entries
+
+
+def _check_commit_dispositions(step_dir: str | Path | None) -> dict:
+    """Every [runtime] upstream commit must be accounted for, loosely.
+
+    Only two things fail: a commit that never appears, and a line whose reason
+    is empty.  Wording, ordering, verdict vocabulary and source references are
+    deliberately unchecked -- judging those belongs to adapter-qa and e2e.
+
+    A missing ``## Upstream commit dispositions`` heading is tolerated when
+    every commit still has a non-empty line somewhere in the summary, so a
+    formatting slip alone never burns a fix round.
+    """
+    if step_dir is None:
+        return {"skipped": True, "detail": "no step directory", "violations": []}
+    step = Path(step_dir)
+    commits_file = step / UPSTREAM_COMMITS_FILE
+    if not commits_file.exists():
+        return {"skipped": True, "detail": "no upstream commit list for this step",
+                "violations": []}
+
+    runtime: list[str] = []
+    commit_text = commits_file.read_text(encoding="utf-8")
+    if not any(_DISPOSITION_ENTRY.match(line) for line in commit_text.splitlines()):
+        # A placeholder or restored state without a real commit list proves
+        # nothing; report it as skipped rather than as a clean pass.
+        return {"skipped": True, "detail": "upstream commit list is empty",
+                "violations": []}
+    for line in commit_text.splitlines():
+        if not _RUNTIME_TAG.search(line):
+            continue
+        match = _DISPOSITION_ENTRY.match(line)
+        if match:
+            runtime.append(match.group(1)[:8])
+
+    if not runtime:
+        return {"skipped": False, "passed": True, "detail": "no [runtime] commits",
+                "violations": []}
+
+    summary_file = step / EACH_STEP_SUMMARY_FILE
+    if not summary_file.exists():
+        return {"skipped": False, "passed": False,
+                "detail": f"{EACH_STEP_SUMMARY_FILE} missing — add '## Upstream "
+                          f"commit dispositions' with one line per [runtime] commit",
+                "violations": [f"{sha} — no disposition" for sha in runtime]}
+
+    body, headed = _disposition_section(summary_file.read_text(encoding="utf-8"))
+    written = _disposition_entries(body)
+    missing = [sha for sha in runtime if sha not in written]
+    empty = [sha for sha in runtime if written.get(sha) is False]
+
+    if missing or empty:
+        return {
+            "skipped": False,
+            "passed": False,
+            "detail": (
+                f"{len(missing)} [runtime] commit(s) without disposition and "
+                f"{len(empty)} with an empty reason — add one line per commit "
+                f"under '## Upstream commit dispositions': - <sha8> — <reason>"
+            ),
+            "violations": [f"{sha} — no disposition" for sha in missing]
+                          + [f"{sha} — empty reason" for sha in empty],
+        }
+
+    detail = f"{len(runtime)} [runtime] commit(s) accounted for"
+    if not headed:
+        detail += " (heading missing; entries found elsewhere)"
+    return {"skipped": False, "passed": True, "detail": detail, "violations": []}
+
+
 def run_check(ascend_path: str | Path, release_tag: str,
               vllm_path: str | Path | None = None,
               vllm_release_path: str | Path | None = None,
@@ -1975,6 +2082,17 @@ def run_check(ascend_path: str | Path, release_tag: str,
         "autofix": fmt.get("autofix") or {},
     })
     if not fmt_ok:
+        all_passed = False
+
+    dispositions = _check_commit_dispositions(artifact_dir)
+    checks.append({
+        "name": "commit_dispositions",
+        "passed": dispositions.get("passed", True),
+        "detail": dispositions.get("detail", ""),
+        "violations": dispositions.get("violations", []),
+        "skipped": dispositions.get("skipped", False),
+    })
+    if not dispositions.get("skipped", False) and not dispositions.get("passed", True):
         all_passed = False
 
     # Maintainability (mainline-continuity) ADVISORIES — passed is always

@@ -87,6 +87,7 @@ pre-change behavior from memory.
 | release tag | {release_tag} |
 | upstream patch | {patch_path} |
 | changed files | {changed_files_path} |
+| upstream commits | {commits_path} |
 | archive dir | {step_dir} |
 
 ## Error Content (inlined)
@@ -632,6 +633,22 @@ Adapted:
 Multi-line fields: indent continuation lines with 2 spaces.
 
 Do NOT write the same text for both fields.
+
+Upstream commit dispositions (MANDATORY — pre_ci fails without them):
+
+`{commits_path}` lists every upstream commit in this step, tagged
+`[runtime]` (touches vllm/ or csrc/) or `[bulk]` (tests/docs/CI only).
+Add this section to step_summary.md for BOTH noop and adapted steps:
+
+```
+## Upstream commit dispositions
+
+- <sha8> — <what you changed, or why no change is needed>
+```
+
+One line per `[runtime]` commit. `[bulk]` commits may share one summary
+line. Only coverage and a non-empty reason are checked — wording, verdict
+vocabulary and source references are judged by adapter-qa and e2e.
 
 ## Last Step Only
 
