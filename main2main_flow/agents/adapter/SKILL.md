@@ -634,17 +634,22 @@ Multi-line fields: indent continuation lines with 2 spaces.
 
 Do NOT write the same text for both fields.
 
-Upstream commit dispositions (MANDATORY — pre_ci fails without them):
+Upstream commit dispositions (required when a per-step commit list exists):
 
-`{commits_path}` lists every upstream commit in this step, tagged
-`[runtime]` (touches vllm/ or csrc/) or `[bulk]` (tests/docs/CI only).
-Add this section to step_summary.md for BOTH noop and adapted steps:
+When the upstream commit list at `{commits_path}` is non-empty, it lists
+this step's upstream commits, tagged `[runtime]` (touches vllm/ or csrc/)
+or `[bulk]` (tests/docs/CI only). Add this section to step_summary.md for
+BOTH noop and adapted steps:
 
 ```
 ## Upstream commit dispositions
 
 - <sha8> — <what you changed, or why no change is needed>
 ```
+
+An empty commit list (final quality-gate fix rounds have no per-step list)
+means skip this section — there is nothing to account for, and the pre_ci
+check does not apply to gate fixes.
 
 One line per `[runtime]` commit. `[bulk]` commits may share one summary
 line. Only coverage and a non-empty reason are checked — wording, verdict

@@ -27,6 +27,15 @@ from main2main_flow.scripts.utils import ci_config_guard as ci_guard
 from main2main_flow.scripts.utils.utils import ts_print
 
 _AGENT_DIR = Path(__file__).parent.parent.parent / "agents"
+
+
+class _SafeFormatCtx(dict):
+    """Missing SKILL.md placeholder renders a marker instead of KeyError."""
+
+    def __missing__(self, key: str) -> str:
+        return f"(missing context value: {key})"
+
+
 # A step adaptation needs ~570 tool calls at ~14s/call (~2h); a 30min cap
 # killed the model mid-work repeatedly (run 32809534429: 6 kills), and each
 # SIGKILL+resume made the session context larger and every later call slower.
@@ -174,6 +183,9 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
     ctx.setdefault("vllm_report_context", "(vllm-report unavailable, use grep)")
     ctx.setdefault("start_commit", "")
     ctx.setdefault("end_commit", "")
+    # Gate fix rounds have no per-step commit list; an empty path tells
+    # SKILL.md's dispositions section to skip (see the SKILL wording).
+    ctx.setdefault("commits_path", "")
     # The release tree is the source of truth for the OLD branch of every
     # version guard (mainline-continuity rules).  Flow passes the worktree
     # path; standalone/debug invocations fall back to this marker.
@@ -228,7 +240,7 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
             error_content = error_content[:head] + mark + error_content[-tail:]
     ctx["error_content"] = error_content or "(none)"
 
-    return template.format_map(ctx), refs_loaded
+    return template.format_map(_SafeFormatCtx(ctx)), refs_loaded
 
 
 def _build_continue_prompt(inputs: dict[str, Any], retry: int) -> str:

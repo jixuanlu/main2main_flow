@@ -169,3 +169,41 @@ def test_error_logs_inline_is_capped(tmp_path):
     assert "chars of error logs" in prompt
     # SKILL.md + capped logs; unbounded inlining would be ~120k chars here.
     assert len(prompt) < oa._ERROR_INLINE_TOTAL_LIMIT + 60000
+
+
+# --- prompt-build robustness ---------------------------------------------
+#
+# SKILL.md is shared across call sites; a placeholder any caller omits must
+# never KeyError the run, and an empty commits_path must render a skip.
+
+def test_build_prompt_tolerates_missing_commits_path(tmp_path):
+    repo = _init_repo(tmp_path)
+    inputs = _inputs(tmp_path, repo)
+    inputs.pop("commits_path")
+
+    prompt, _refs = oa._build_prompt(inputs)
+
+    # setdefault fallback → empty path; no placeholder survives.
+    assert "{commits_path}" not in prompt
+
+
+def test_build_prompt_unknown_missing_key_renders_marker(tmp_path):
+    repo = _init_repo(tmp_path)
+    inputs = _inputs(tmp_path, repo)
+    inputs.pop("patch_path")  # not covered by a setdefault fallback
+
+    prompt, _refs = oa._build_prompt(inputs)
+
+    assert "(missing context value: patch_path)" in prompt
+
+
+def test_build_prompt_empty_commits_path_skips_dispositions(tmp_path):
+    repo = _init_repo(tmp_path)
+    inputs = _inputs(tmp_path, repo)
+    inputs["commits_path"] = ""
+
+    prompt, _refs = oa._build_prompt(inputs)
+
+    assert "required when a per-step commit list exists" in prompt
+    assert "An empty commit list" in prompt
+    assert "{commits_path}" not in prompt  # every placeholder was substituted

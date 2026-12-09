@@ -2891,6 +2891,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             "step_dir": str(gate_dir),
             "patch_path": "",
             "changed_files_path": "",
+            # Gate fix rounds have no per-step commit list — skip dispositions.
+            "commits_path": "",
             "ascend_path": self.state.vllm_ascend_path,
             "release_tag": self.state.release_tag,
             "vllm_path": self.state.vllm_path,
