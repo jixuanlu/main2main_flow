@@ -15,7 +15,10 @@ from typing import Literal
 from pydantic import BaseModel
 
 from main2main_flow.interface_report.runtime import scan_for_flow
-from main2main_flow.interface_report.handoff import load_report, load_assessment, qa_context, validate_review, warn_handoff
+from main2main_flow.interface_report.handoff import (load_report, load_assessment, qa_context,
+                                                     validate_review, warn_handoff,
+                                                     record_gate_candidate,
+                                                     POTENTIAL_GATE_BLOCKS_FILE)
 from main2main_flow.scripts.agent.opencode_adapter import AdaptResult, run_opencode_adapter, run_opencode_review
 from main2main_flow.scripts.utils import ci_config_guard
 from main2main_flow.scripts.utils.baseline_rebase import rebase_baseline
@@ -64,6 +67,7 @@ from main2main_flow.scripts.utils.utils import (
     GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE, FINAL_STATUS_FILE, INTERFACE_RUN_DIR,
     TEST_ARTIFACT_QUARANTINE_FILE, GATE_E2E_CRASH_FILE,
     INTERFACE_QA_REPORT_FILE, INTERFACE_STATUS_FILE,
+    UPSTREAM_COMMITS_FILE,
 )
 
 # Files that are tracking/metadata, not real adaptation changes — excluded
@@ -758,10 +762,34 @@ class Main2MainFlow:
         except ValueError as exc:
             detail = f"Adapter summary: {exc}. QA must review the report, summary prose and actual source."
             warn_handoff(detail)
+            record_gate_candidate(step_dir, f"adapter decisions invalid: {exc}")
             if warnings is not None:
                 warnings.append(detail)
             assessment = None
+        if assessment is None and report is not None and report.roots:
+            record_gate_candidate(
+                step_dir, "adapter recorded no per-root decisions for the report")
         return report, assessment
+
+    def _append_potential_gate_blocks(self, step_dir: Path) -> None:
+        """Append shadow interface-gate findings to step_summary.md.
+
+        Shadow mode computes the same verdict an enforcing gate would use but
+        never blocks.  Surfacing it in the summary keeps the signal visible in
+        the PR body instead of burying it in the step log.
+        """
+        blocks = step_dir / POTENTIAL_GATE_BLOCKS_FILE
+        if not blocks.exists() or not blocks.read_text(encoding="utf-8").strip():
+            return
+        summary_path = step_dir / EACH_STEP_SUMMARY_FILE
+        text = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+        if "## Potential gate blocks" in text:
+            return
+        with open(summary_path, "a", encoding="utf-8") as stream:
+            stream.write("\n## Potential gate blocks\n\n")
+            stream.write("Shadow only — an enforcing interface gate would fail on:\n\n")
+            stream.write(blocks.read_text(encoding="utf-8"))
+        ts_print(f"[shadow] recorded potential interface gate blocks in {summary_path}")
 
     def _run_adapter_qa(
         self, ascend_path: str, vllm_path: str, step_id: str,
@@ -896,6 +924,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         validate_review(review, report, step_id, assessment=assessment)
                     except (ValueError, TypeError, AttributeError) as exc:
                         warn_handoff(f"QA extra interface fields: {exc}. Using the original verdict/issues policy.")
+                        record_gate_candidate(step_dir, f"QA interface review invalid: {exc}")
                 verdict = review.get("verdict", "")
                 issues = review.get("issues", [])
                 runtime_issues: list[str] = []
@@ -1556,6 +1585,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             step_dir.mkdir(parents=True, exist_ok=True)
             (step_dir / VLLM_GIT_PATCH_FILE).write_text(step["upstream_patch"], encoding="utf-8")
             (step_dir / VLLM_GIT_CHANGED_FILES).write_text(step["changed_files"], encoding="utf-8")
+            (step_dir / UPSTREAM_COMMITS_FILE).write_text(
+                step.get("commits_md", ""), encoding="utf-8")
 
         # Snapshot the base tree's known-failing UT node IDs ONCE per run.
         # Runs consume a moving vllm main; a fresh-mode step can start from
@@ -3239,6 +3270,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         error_logs: list[str] = list(self.state.test_errors)
         patch_path = step_dir / VLLM_GIT_PATCH_FILE
         changed_files_path = step_dir / VLLM_GIT_CHANGED_FILES
+        commits_path = step_dir / UPSTREAM_COMMITS_FILE
         adapt_result: AdaptResult | None = None
 
         pre_ci_passed = False
@@ -3335,6 +3367,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "step_dir": str(step_dir),
                 "patch_path": str(patch_path),
                 "changed_files_path": str(changed_files_path),
+                "commits_path": str(commits_path),
                 "ascend_path": ascend_path,
                 "release_tag": self.state.release_tag,
                 "vllm_path": vllm_path,
@@ -3751,6 +3784,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         )
         if reset_r.returncode != 0:
             ts_print(f"[ai_analysis] {step_id}: failed to reset vllm: {reset_r.stderr.strip()}")
+
+        # Shadow interface gate: record what an enforcing gate would block.
+        # Runs after the adapter and QA wrote their summaries, so the evidence
+        # is complete; never changes the return value here.
+        self._append_potential_gate_blocks(step_dir)
 
         return True
 

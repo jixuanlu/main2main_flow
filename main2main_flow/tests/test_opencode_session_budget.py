@@ -36,6 +36,7 @@ def _inputs(tmp_path, repo):
         "patch_path": "/p.diff", "step_summary_path": "/s.md",
         "step_dir": str(tmp_path), "code_structure_guide_file": "g.md",
         "changed_files_path": "/c.txt", "previous_step_summary_path": "/ps.md",
+        "commits_path": "/upstream_commits.md",
     }
 
 

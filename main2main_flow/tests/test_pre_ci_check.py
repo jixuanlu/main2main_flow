@@ -71,7 +71,7 @@ def test_run_check_without_vllm_path_skips_mypy_ut(monkeypatch, tmp_path: Path) 
     assert called == []
     assert [c["name"] for c in result["checks"]] == [
         "version_strings", "temp_files", "torch_import_health",
-        "format", "maintainability",
+        "format", "commit_dispositions", "maintainability",
         "release_lane"]
 
 
@@ -214,6 +214,60 @@ def test_run_check_runs_mypy_ut_concurrently(monkeypatch, tmp_path: Path) -> Non
     by_name = {c["name"]: c for c in result["checks"]}
     assert by_name["mypy"]["detail"] == "mypy ok"
     assert by_name["ut"]["detail"] == "ut ok"
+
+
+# --- upstream commit dispositions ------------------------------------------
+# The step diff hides which upstream commits produced it, so a commit that was
+# never looked at stays silently unadapted (see mamba_prefill_checkpoints).
+# The check only asks for presence plus a non-empty reason.
+
+_COMMITS_MD = """# Upstream commits in this step
+
+- `436f5d67` 2026-12-04 [runtime] [Core][Mamba] Normalize checkpoints
+- `937ab383` 2026-12-05 [runtime] [Model] Qwen4 MoE
+- `a1b2c3d4` 2026-12-05 [bulk] [CI] bump action
+"""
+
+
+def _dispositions(tmp_path: Path, summary: str) -> dict:
+    (tmp_path / "upstream_commits.md").write_text(_COMMITS_MD)
+    (tmp_path / "step_summary.md").write_text(summary)
+    return pre_ci_check._check_commit_dispositions(tmp_path)
+
+
+def test_dispositions_all_runtime_commits_accounted(tmp_path: Path) -> None:
+    result = _dispositions(tmp_path, (
+        "## Upstream commit dispositions\n"
+        "- 436f5d67 — adapted input_batch and schedulers\n"
+        "- 937ab383 — Qwen4 MoE unused by ascend\n"
+        "- bulk: a1b2c3d4\n"))
+    assert result["passed"] is True
+
+
+def test_dispositions_missing_commit_fails(tmp_path: Path) -> None:
+    result = _dispositions(tmp_path, (
+        "## Upstream commit dispositions\n- 436f5d67 — adapted\n"))
+    assert result["passed"] is False
+    assert any("937ab383" in v for v in result["violations"])
+
+
+def test_dispositions_empty_reason_fails(tmp_path: Path) -> None:
+    result = _dispositions(tmp_path, (
+        "## Upstream commit dispositions\n"
+        "- 436f5d67 — adapted\n- 937ab383 —\n"))
+    assert result["passed"] is False
+    assert any("empty reason" in v for v in result["violations"])
+
+
+def test_dispositions_missing_heading_still_passes(tmp_path: Path) -> None:
+    result = _dispositions(tmp_path, (
+        "- 436f5d67 — adapted\n- 937ab383 — no change\n"))
+    assert result["passed"] is True
+
+
+def test_dispositions_skipped_without_commit_list(tmp_path: Path) -> None:
+    (tmp_path / "step_summary.md").write_text("")
+    assert pre_ci_check._check_commit_dispositions(tmp_path)["skipped"] is True
 
 
 # --- persistent mypy lint venv (_ensure_mypy_venv) -------------------------

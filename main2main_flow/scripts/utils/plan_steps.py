@@ -449,12 +449,64 @@ def emit_plan_summary(plan: dict[str, Any]) -> None:
         f.write("\n".join(lines) + "\n")
 
 
+# Paths whose changes cannot alter runtime behavior.  A commit touching only
+# these is rendered as [bulk] so the adapter does not need a per-commit
+# disposition for it; everything else is [runtime] and must be accounted for.
+BULK_PREFIXES = (
+    "tests/", "docs/", "examples/", "benchmarks/", "requirements/",
+    ".github/", ".buildkite/",
+)
+
+
+def _commit_kind(vllm_path: Path, sha: str) -> str:
+    """Classify a commit by the paths it touches.
+
+    ``diff-tree`` is used instead of ``git show`` because a merge commit yields
+    an empty ``git show --name-only`` list, which would be misread as "touches
+    nothing".  ``-m --first-parent`` gives the merge's first-parent diff.
+    An empty list is classified as [runtime] on purpose: under-reporting the
+    required dispositions is worse than asking for one extra line.
+    """
+    output = run_git(
+        vllm_path, "diff-tree", "--no-commit-id", "--name-only", "-r",
+        "-m", "--first-parent", sha,
+    )
+    files = [f.strip() for f in output.splitlines() if f.strip()]
+    if not files:
+        return "runtime"
+    return "bulk" if all(f.startswith(BULK_PREFIXES) for f in files) else "runtime"
+
+
+def _render_commits_md(vllm_path: Path, commits: list[dict[str, Any]],
+                       start: str, end: str) -> str:
+    """Render the step's upstream commits with titles and runtime/bulk tags."""
+    lines = [
+        f"# Upstream commits in this step ({start[:8]}..{end[:8]})",
+        "",
+        "Each [runtime] commit must get its own line under",
+        "`## Upstream commit dispositions` in step_summary.md.",
+        "[bulk] commits (tests/docs/CI only) may be covered by one summary line.",
+        "",
+    ]
+    for commit in commits:
+        sha = commit["sha"]
+        kind = _commit_kind(vllm_path, sha)
+        subject = commit.get("subject", "")
+        date = commit.get("date", "")
+        lines.append(f"- `{sha[:8]}` {date} [{kind}] {subject}".rstrip())
+    return "\n".join(lines) + "\n"
+
+
 def _enrich_steps_with_diff(vllm_path: Path, steps: list[dict[str, Any]]) -> None:
     for step in steps:
         step["upstream_patch"] = run_git(
             vllm_path, "diff",
             f"{step['start_commit']}..{step['end_commit']}",
             "--", ":(top)vllm/",
+        )
+        step["commits_md"] = _render_commits_md(
+            vllm_path, step.get("commits", []),
+            step["start_commit"], step["end_commit"],
         )
         changed_files = run_git(
             vllm_path, "diff", "--name-only",
