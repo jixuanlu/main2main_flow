@@ -302,6 +302,55 @@ def _numpy_drifted(spec: str, installed: str) -> bool:
         return False
 
 
+def _installed_distributions(venv_python: str | Path) -> dict[str, str]:
+    """Map normalized distribution names to versions installed in the venv."""
+    probe = (
+        "import importlib.metadata as m, json, re; "
+        "print(json.dumps({re.sub(r'[-_.]+', '-', "
+        "(d.metadata.get('Name') or '')).lower(): d.version "
+        "for d in m.distributions()}))"
+    )
+    try:
+        r = subprocess.run([str(venv_python), "-c", probe],
+                           capture_output=True, text=True, timeout=60)
+        return json.loads(r.stdout) if r.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+def _install_missing_release_requirements(
+        venv_python: str | Path, vllm_release_path: str | Path) -> None:
+    """Install requirements declared by the release tree that the venv lacks."""
+    if not venv_python:
+        return
+    req_file = Path(vllm_release_path) / "requirements" / "common.txt"
+    if not req_file.exists():
+        return
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.version import Version
+
+    installed = _installed_distributions(venv_python)
+    missing: list[str] = []
+    for raw in req_file.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            req = Requirement(line)
+        except InvalidRequirement:
+            continue
+        if req.marker and not req.marker.evaluate():
+            continue
+        current = installed.get(req.name)
+        if current is None or not req.specifier.contains(
+                Version(current), prereleases=True):
+            missing.append(str(req))
+    if missing:
+        ts_print(f"[pre_ci] ut: installing release-only requirements: "
+                 f"{', '.join(missing)}")
+        pip_install_with_fallback(venv_python, list(missing))
+
+
 def _ensure_ut_venv(target_numpy_spec: str) -> tuple[Path | None, str]:
     """Create-or-reuse the persistent UT venv; return (venv_dir, venv_python).
 
@@ -776,6 +825,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     if vllm_release_path and release_tag:
         rel_ver = release_tag.lstrip("v")
         versions.append((rel_ver, Path(vllm_release_path), rel_ver))
+        _install_missing_release_requirements(venv_python, Path(vllm_release_path))
 
     try:
         # Swap INSIDE the try: any raise between here and the loop (or in
